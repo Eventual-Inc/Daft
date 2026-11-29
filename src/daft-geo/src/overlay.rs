@@ -446,7 +446,9 @@ fn overlay_inner(a: &Prepared, b: &Prepared, op: OverlayOp) -> Geometry {
 #[derive(Clone, Copy)]
 struct OverlayPt(Coord);
 
-impl i_overlay::i_float::float::compatible::FloatPointCompatible<f64> for OverlayPt {
+impl i_overlay::i_float::float::compatible::FloatPointCompatible for OverlayPt {
+    type Scalar = f64;
+
     fn from_xy(x: f64, y: f64) -> Self {
         Self(Coord { x, y })
     }
@@ -485,11 +487,13 @@ fn boolean_op(x: &MultiPolygon, y: &MultiPolygon, op: OverlayOp) -> MultiPolygon
         OverlayOp::Difference => OverlayRule::Difference,
         OverlayOp::SymDifference => OverlayRule::Xor,
     };
-    let options = OverlayOptions {
-        preserve_input_collinear: true,
-        preserve_output_collinear: true,
-        ..OverlayOptions::ogc()
-    };
+    // i_overlay 4.5.2 looped forever in its OGC shape extraction with
+    // `preserve_input_collinear` on some valid inputs (on pbldg, a 7-vertex
+    // building against a 23,881-vertex raster-traced parcel ran for hours);
+    // 9.2.1 returns in milliseconds.
+    let mut options = OverlayOptions::ogc();
+    options.preserve_input_collinear = true;
+    options.preserve_output_collinear = true;
     let shapes =
         FloatOverlay::with_subj_and_clip_custom(&paths(x), &paths(y), options, Default::default())
             .overlay(rule, FillRule::EvenOdd);
@@ -571,14 +575,112 @@ fn absorb(
         .filter(|ls| !ls.lines().all(|l| on_boundary(midpoint(l))))
         .collect();
     let line_segs = segments(&lines);
+    // `areas.intersects` is a linear scan per point; with many points (two
+    // dense boundaries crossing ~1e5 times) it dominated, so they use an index.
+    let interior = (points.len().saturating_mul(ring_segs.len()) > 200_000)
+        .then(|| InteriorIndex::new(&areas));
     let points = points
         .into_iter()
-        .filter(|p| !on_boundary(p.0) && !is_on(p.0, &line_segs) && !areas.intersects(p))
+        .filter(|p| {
+            !on_boundary(p.0)
+                && !is_on(p.0, &line_segs)
+                && !match &interior {
+                    // Off the boundary here, so "intersects" means "inside".
+                    Some(index) => index.contains_interior(p.0),
+                    None => areas.intersects(p),
+                }
+        })
         .collect();
     Parts {
         points,
         lines,
         areas,
+    }
+}
+
+/// Point-in-MultiPolygon for many query points not on the boundary: the parity
+/// of a ray to +x crossing each ring, over an R-tree of the ring segments. As
+/// `Intersects` for such points, a point is inside when it is inside some
+/// polygon's exterior ring and none of that polygon's holes.
+struct InteriorIndex {
+    /// Each segment with its polygon and ring (0 = exterior).
+    segs: Vec<(Line, usize, usize)>,
+    tree: SegTree,
+    max_x: f64,
+}
+
+impl InteriorIndex {
+    fn new(areas: &MultiPolygon) -> Self {
+        let segs: Vec<(Line, usize, usize)> = areas
+            .iter()
+            .enumerate()
+            .flat_map(|(pi, p)| {
+                std::iter::once(p.exterior())
+                    .chain(p.interiors())
+                    .enumerate()
+                    .flat_map(move |(ri, r)| r.lines().map(move |l| (l, pi, ri)))
+            })
+            .collect();
+        let max_x = segs
+            .iter()
+            .map(|(l, _, _)| l.start.x.max(l.end.x))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let items = segs
+            .iter()
+            .enumerate()
+            .map(|(i, (l, _, _))| {
+                let r = l.bounding_rect();
+                rstar::primitives::GeomWithData::new(
+                    rstar::primitives::Rectangle::from_corners(
+                        [r.min().x, r.min().y],
+                        [r.max().x, r.max().y],
+                    ),
+                    i,
+                )
+            })
+            .collect();
+        Self {
+            segs,
+            tree: rstar::RTree::bulk_load(items),
+            max_x,
+        }
+    }
+
+    /// `p` must not lie on any ring.
+    fn contains_interior(&self, p: Coord) -> bool {
+        use geo::kernels::{Kernel, Orientation, RobustKernel};
+        if !(p.x <= self.max_x) {
+            return false;
+        }
+        let ray = rstar::AABB::from_corners([p.x, p.y], [self.max_x, p.y]);
+        let mut crossed: Vec<(usize, usize)> = self
+            .tree
+            .locate_in_envelope_intersecting(ray)
+            .filter_map(|item| {
+                let (l, pi, ri) = self.segs[item.data];
+                // Half-open in y, so a vertex on the ray is counted once.
+                if (l.start.y > p.y) == (l.end.y > p.y) {
+                    return None;
+                }
+                let side = RobustKernel::orient2d(l.start, l.end, p);
+                let right_of_p = if l.end.y > l.start.y {
+                    side == Orientation::CounterClockwise
+                } else {
+                    side == Orientation::Clockwise
+                };
+                right_of_p.then_some((pi, ri))
+            })
+            .collect();
+        crossed.sort_unstable();
+        // Rings crossed an odd number of times contain `p`.
+        let mut odd: Vec<(usize, usize)> = vec![];
+        for run in crossed.chunk_by(|x, y| x == y) {
+            if run.len() % 2 == 1 {
+                odd.push(run[0]);
+            }
+        }
+        odd.iter()
+            .any(|&(pi, ri)| ri == 0 && !odd.iter().any(|&(pj, rj)| pj == pi && rj != 0))
     }
 }
 
@@ -617,20 +719,24 @@ fn boundary_touches(a: &MultiPolygon, b: &MultiPolygon) -> (Vec<LineString>, Vec
             continue;
         }
         let mut cuts: Vec<(f64, Coord)> = vec![];
+        let mut cands = PieceCandidates::default();
         for o in near {
             match line_intersection(seg, *o) {
                 Some(LineIntersection::SinglePoint { intersection, .. }) => {
                     points.push(Point::from(intersection));
                     cuts.push((param(seg, intersection), intersection));
+                    cands.crossing(intersection, *o);
                 }
                 Some(LineIntersection::Collinear { intersection }) => {
                     shared_runs.push(intersection);
                     cuts.push((param(seg, intersection.start), intersection.start));
                     cuts.push((param(seg, intersection.end), intersection.end));
+                    cands.collinear.push(*o);
                 }
                 None => {}
             }
         }
+        cands.finish();
         cuts.retain(|(t, c)| *t > 0.0 && *t < 1.0 && *c != seg.start && *c != seg.end);
         cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
         cuts.dedup_by(|x, y| x.1 == y.1);
@@ -643,7 +749,7 @@ fn boundary_touches(a: &MultiPolygon, b: &MultiPolygon) -> (Vec<LineString>, Vec
             let piece = Line::new(start, c);
             // Every vertex of a shared run lies on `b`, so it is a node: each
             // shared piece is its own line (GEOS splits there too).
-            if is_shared(piece, &sb) {
+            if cands.contains_piece(piece) {
                 lines.push(LineString::new(vec![piece.start, piece.end]));
             }
             start = c;
@@ -788,19 +894,23 @@ fn node(lines: &[LineString], other: &Segs) -> Noded {
                     continue;
                 }
                 let mut cuts: Vec<(f64, Coord)> = vec![];
+                let mut cands = PieceCandidates::default();
                 for o in near {
                     match line_intersection(seg, *o) {
                         Some(LineIntersection::SinglePoint { intersection, .. }) => {
                             cuts.push((param(seg, intersection), intersection));
                             nodes.insert(bits(intersection));
+                            cands.crossing(intersection, *o);
                         }
                         Some(LineIntersection::Collinear { intersection }) => {
                             cuts.push((param(seg, intersection.start), intersection.start));
                             cuts.push((param(seg, intersection.end), intersection.end));
+                            cands.collinear.push(*o);
                         }
                         None => {}
                     }
                 }
+                cands.finish();
                 cuts.retain(|(t, c)| *t > 0.0 && *t < 1.0 && *c != seg.start && *c != seg.end);
                 cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
                 cuts.dedup_by(|x, y| x.1 == y.1);
@@ -816,7 +926,7 @@ fn node(lines: &[LineString], other: &Segs) -> Noded {
                     let line = Line::new(start, c);
                     pieces.push(Piece {
                         line,
-                        shared: is_shared(line, other),
+                        shared: cands.contains_piece(line),
                     });
                     start = c;
                 }
@@ -847,9 +957,9 @@ fn param(seg: Line, c: Coord) -> f64 {
     }
 }
 
-/// True when `line` lies on one of `other`'s segments.
-fn is_shared(line: Line, other: &Segs) -> bool {
-    other.near(line.bounding_rect()).any(|o| {
+/// True when `line` lies on one of `cands`.
+fn lies_on_any<'a>(line: Line, cands: impl IntoIterator<Item = &'a Line>) -> bool {
+    cands.into_iter().any(|o| {
         matches!(
             line_intersection(line, *o),
             Some(LineIntersection::Collinear { intersection })
@@ -857,6 +967,51 @@ fn is_shared(line: Line, other: &Segs) -> bool {
                     || (intersection.start == line.end && intersection.end == line.start)
         )
     })
+}
+
+/// The segments of the other input that a piece of one noded segment `seg`
+/// can lie on, so each piece is tested against a few, not every segment near
+/// it. Re-querying the R-tree per piece made noding O(k^2) per segment when
+/// k segments cross it (two dense stars ran for minutes).
+///
+/// A segment containing a piece of `seg` either overlaps `seg` collinearly, or
+/// (only through rounding, for a tiny piece between two nearly coincident
+/// crossings, whose direction is noise) passes through both of the piece's
+/// end points, which are cut points; so it was recorded at one of them.
+#[derive(Default)]
+struct PieceCandidates {
+    collinear: Vec<Line>,
+    /// Segments by the bits of the cut point they produced, sorted by key.
+    at_cut: Vec<((u64, u64), Line)>,
+}
+
+impl PieceCandidates {
+    fn crossing(&mut self, at: Coord, o: Line) {
+        self.at_cut.push((bits(at), o));
+    }
+
+    fn finish(&mut self) {
+        self.at_cut.sort_by_key(|(k, _)| *k);
+    }
+
+    fn at(&self, c: Coord) -> impl Iterator<Item = &Line> {
+        let k = bits(c);
+        let from = self.at_cut.partition_point(|(x, _)| *x < k);
+        self.at_cut[from..]
+            .iter()
+            .take_while(move |(x, _)| *x == k)
+            .map(|(_, l)| l)
+    }
+
+    fn contains_piece(&self, piece: Line) -> bool {
+        lies_on_any(
+            piece,
+            self.collinear
+                .iter()
+                .chain(self.at(piece.start))
+                .chain(self.at(piece.end)),
+        )
+    }
 }
 
 /// Join the kept pieces of each noded line into linestrings. Consecutive kept
@@ -938,12 +1093,34 @@ impl SegSource<'_> {
 const CROSSING_STEPS_PER_SIN: f64 = 2.0;
 /// Cap on how far (in grid steps) a vertex is moved onto a crossing.
 const CROSSING_MAX_STEPS: f64 = 64.0;
+/// Segment-index candidates the snapper may visit per input vertex, summed
+/// over all of a row's crossing lookups (see [`Snapper::visits_left`]), on top
+/// of [`SNAP_BASE_VISITS`]. Dense stars use ~120 per vertex, parcels ~1.
+const SNAP_VISITS_PER_VERTEX: usize = 128;
+/// Visits every row may use regardless of size (a few seconds at most), so
+/// small dense inputs stay exact: a 3k-vertex diagonal comb uses ~2.7M.
+const SNAP_BASE_VISITS: usize = 1 << 23;
+
+/// Euclidean distance from `c` to segment `l`.
+fn point_segment_distance(c: Coord, l: Line) -> f64 {
+    let d = l.delta();
+    let len2 = d.x * d.x + d.y * d.y;
+    let t = if len2 > 0.0 {
+        (((c.x - l.start.x) * d.x + (c.y - l.start.y) * d.y) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (l.start.x + t * d.x - c.x).hypot(l.start.y + t * d.y - c.y)
+}
 
 /// Makes overlay output vertices independent of i_overlay's grid.
 ///
-/// i_overlay converts coordinates to integers with a power-of-two scale of
-/// `2^(29 - round(log2(half_extent)))`, centred on the inputs' bounding box
-/// (`i_float::adapter::FloatPointAdapter`), so every input vertex moves by up
+/// i_overlay converts coordinates to integers with a power-of-two scale,
+/// centred on the inputs' bounding box (`i_float::adapter::FloatPointAdapter`):
+/// `2^(29 - ceil(log2(radius)))` in i_overlay 9 (the boolean ops here) and
+/// `2^(29 - round(log2(half_extent)))` in 4.5 (geo's own ops, e.g.
+/// `unary_union`, whose results are snapped too). `step` is the coarser of the
+/// two, so it bounds either engine's grid. Every input vertex moves by up
 /// to half a grid step — ~3 mm for a parcel intersected with a 60°-wide
 /// region — and every crossing lands on the nearest grid point. Each output
 /// vertex is replaced by:
@@ -953,6 +1130,14 @@ const CROSSING_MAX_STEPS: f64 = 64.0;
 ///    move that crossing (it grows as the segments get closer to parallel),
 ///
 /// and is left alone otherwise.
+///
+/// Crossing lookups share a per-row budget of segment-index candidates. On
+/// dense inputs whose long thin segments have heavily overlapping boxes (e.g.
+/// two 50k-vertex stars), every lookup meets hundreds of boxes and snapping
+/// alone ran for minutes; once the budget is spent, the remaining vertices
+/// keep i_overlay's grid coordinates (valid, within `CROSSING_MAX_STEPS` of
+/// GEOS, but not bit-identical to it). The budget is a count, so results stay
+/// deterministic, and it is far above what parcel-sized inputs use.
 struct Snapper<'a> {
     /// One grid step (an upper bound on i_overlay's).
     step: f64,
@@ -962,6 +1147,8 @@ struct Snapper<'a> {
     coords: [&'a [Coord]; 2],
     /// Each operand's segments, for crossing vertices.
     segs: [Option<SegSource<'a>>; 2],
+    /// Segment-index candidates crossing lookups may still visit.
+    visits_left: std::cell::Cell<usize>,
 }
 
 impl<'a> Snapper<'a> {
@@ -987,17 +1174,23 @@ impl<'a> Snapper<'a> {
         };
         let half = rect.map_or(0.0, |r| r.width().max(r.height()) / 2.0);
         let step = if half.is_finite() && half > 0.0 {
-            // i_float rounds log2 half away from zero (`FloatNumber::to_i32`).
-            let log2 = half.log2();
-            2f64.powi((log2 + 0.5f64.copysign(log2)) as i32 - 29)
+            // i_float 5 (i_overlay 9) uses ceil(log2 radius), measuring from a
+            // rounded centre that can make the radius a hair larger than
+            // `half`; i_float 1.x (i_overlay 4.5) rounds log2, which is never
+            // larger.
+            let ceil = (half * (1.0 + 1e-12)).log2().ceil() as i32;
+            2f64.powi(ceil - 29)
         } else {
             0.0
         };
+        let n = coords[0].len() + coords[1].len();
+        let budget = SNAP_BASE_VISITS.saturating_add(SNAP_VISITS_PER_VERTEX.saturating_mul(n));
         Self {
             step,
             tolerance: 2.0 * step,
             coords,
             segs,
+            visits_left: std::cell::Cell::new(budget),
         }
     }
 
@@ -1038,12 +1231,35 @@ impl<'a> Snapper<'a> {
                 y: c.y + reach,
             },
         );
-        let near: Vec<Line> = self
-            .segs
-            .iter()
-            .flatten()
-            .flat_map(|s| s.get().near(probe).copied())
-            .collect();
+        // A crossing accepted below lies within `reach` of `c` and on both of
+        // its segments, so both pass within `reach` of `c`. The R-tree matches
+        // bounding boxes, and a long diagonal segment's box covers points far
+        // from the segment: on dense inputs thousands of such boxes met the
+        // probe and the pair loop below went O(k^2) per vertex (on pbldg one
+        // cut pair ran for hours). Dropping segments farther than `2 * reach`
+        // (slack for rounding) removes only pairs that are never accepted, so
+        // the result is unchanged.
+        let mut left = self.visits_left.get();
+        if left == 0 {
+            return None;
+        }
+        let mut near: Vec<Line> = Vec::new();
+        for s in self.segs.iter().flatten() {
+            for l in s.get().near(probe) {
+                if left == 0 {
+                    // Out of budget mid-lookup: the candidates are incomplete,
+                    // so this vertex is not snapped rather than snapped to a
+                    // possibly wrong crossing.
+                    self.visits_left.set(0);
+                    return None;
+                }
+                left -= 1;
+                if point_segment_distance(c, *l) <= 2.0 * reach {
+                    near.push(*l);
+                }
+            }
+        }
+        self.visits_left.set(left);
         let mut best: Option<(f64, Coord)> = None;
         for (i, &p) in near.iter().enumerate() {
             for &q in &near[i + 1..] {
@@ -1115,6 +1331,256 @@ mod tests {
 
     fn run(a: Geometry, b: Geometry, op: OverlayOp) -> Geometry {
         overlay(&Prepared::new(a), &Prepared::new(b), op).unwrap()
+    }
+
+    #[test]
+    fn point_segment_distance_uses_the_segment_not_its_box() {
+        let diagonal = Line::new(Coord { x: 0.0, y: 0.0 }, Coord { x: 10.0, y: 10.0 });
+        // Inside the segment's bounding box but far from the segment itself.
+        assert!((point_segment_distance(Coord { x: 0.0, y: 10.0 }, diagonal) - 50f64.sqrt()).abs() < 1e-12);
+        assert_eq!(point_segment_distance(Coord { x: 5.0, y: 5.0 }, diagonal), 0.0);
+        // Past an end: distance to that end.
+        assert_eq!(point_segment_distance(Coord { x: 13.0, y: 14.0 }, diagonal), 5.0);
+        let point = Line::new(Coord { x: 1.0, y: 1.0 }, Coord { x: 1.0, y: 1.0 });
+        assert_eq!(point_segment_distance(Coord { x: 4.0, y: 5.0 }, point), 5.0);
+    }
+
+    /// Deterministic xorshift in [lo, hi).
+    fn rng(mut seed: u64) -> impl FnMut(f64, f64) -> f64 {
+        move |lo, hi| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+        }
+    }
+
+    /// The pre-optimisation `is_shared`: an R-tree query per piece.
+    fn shared_by_full_query(line: Line, other: &Segs) -> bool {
+        other.near(line.bounding_rect()).any(|o| {
+            matches!(
+                line_intersection(line, *o),
+                Some(LineIntersection::Collinear { intersection })
+                    if (intersection.start == line.start && intersection.end == line.end)
+                        || (intersection.start == line.end && intersection.end == line.start)
+            )
+        })
+    }
+
+    /// Noding marks a piece shared exactly when the full R-tree query did,
+    /// on integer-grid lines where collinear overlaps and touches are common.
+    #[test]
+    fn noded_shared_flags_match_full_query() {
+        let mut rnd = rng(0xD1B5_4A32_D192_ED03);
+        let grid_line = |rnd: &mut dyn FnMut(f64, f64) -> f64| {
+            let n = 2 + rnd(0.0, 5.0) as usize;
+            let mut c: Vec<Coord> = (0..n)
+                .map(|_| Coord {
+                    x: rnd(0.0, 7.0).floor(),
+                    y: rnd(0.0, 7.0).floor(),
+                })
+                .collect();
+            c.dedup();
+            LineString::new(c)
+        };
+        let (mut pieces, mut shared) = (0, 0);
+        for _ in 0..3000 {
+            let a: Vec<LineString> = (0..3).map(|_| grid_line(&mut rnd)).collect();
+            let b: Vec<LineString> = (0..3).map(|_| grid_line(&mut rnd)).collect();
+            let sb = segments(&b);
+            for piece in node(&a, &sb).lines.iter().flatten() {
+                pieces += 1;
+                shared += usize::from(piece.shared);
+                assert_eq!(
+                    piece.shared,
+                    shared_by_full_query(piece.line, &sb),
+                    "{:?} vs {b:?}",
+                    piece.line
+                );
+            }
+        }
+        assert!(shared > 50 && shared < pieces, "{shared} of {pieces}");
+    }
+
+    /// `boundary_touches` returns exactly the parts of `a`'s boundary lying on
+    /// `b`'s: every returned edge lies on both, and their total length is the
+    /// brute-force collinear overlap of the two boundaries.
+    #[test]
+    fn boundary_touches_edges_are_exactly_the_shared_boundary() {
+        use geo::{Euclidean, Length};
+        let mut rnd = rng(0x9E37_79B9_7F4A_7C15);
+        let grid_rect = |rnd: &mut dyn FnMut(f64, f64) -> f64| {
+            let (x0, y0) = (rnd(0.0, 6.0).floor(), rnd(0.0, 6.0).floor());
+            let (w, h) = (1.0 + rnd(0.0, 4.0).floor(), 1.0 + rnd(0.0, 4.0).floor());
+            Polygon::new(
+                LineString::from(vec![
+                    (x0, y0),
+                    (x0 + w, y0),
+                    (x0 + w, y0 + h),
+                    (x0, y0 + h),
+                    (x0, y0),
+                ]),
+                vec![],
+            )
+        };
+        let rings = |m: &MultiPolygon| -> Vec<Line> {
+            m.iter().flat_map(|p| p.exterior().lines()).collect()
+        };
+        let mut with_shared = 0;
+        for _ in 0..600 {
+            let a = MultiPolygon::new(vec![grid_rect(&mut rnd)]);
+            let b = MultiPolygon::new(vec![grid_rect(&mut rnd)]);
+            let (lines, _) = boundary_touches(&a, &b);
+            let (ra, rb) = (rings(&a), rings(&b));
+            let lies_on = |l: Line, set: &[Line]| {
+                set.iter().any(|s| {
+                    matches!(
+                        line_intersection(l, *s),
+                        Some(LineIntersection::Collinear { intersection })
+                            if Euclidean.length(&intersection) == Euclidean.length(&l)
+                    )
+                })
+            };
+            let mut got = 0.0;
+            for ls in &lines {
+                for l in ls.lines() {
+                    assert!(lies_on(l, &ra) && lies_on(l, &rb), "{l:?}: {a:?} vs {b:?}");
+                    got += Euclidean.length(&l);
+                }
+            }
+            let want: f64 = ra
+                .iter()
+                .flat_map(|x| rb.iter().map(move |y| (*x, *y)))
+                .filter_map(|(x, y)| match line_intersection(x, y) {
+                    Some(LineIntersection::Collinear { intersection }) => {
+                        Some(Euclidean.length(&intersection))
+                    }
+                    _ => None,
+                })
+                .sum();
+            assert_eq!(got, want, "{a:?} vs {b:?}");
+            with_shared += usize::from(want > 0.0);
+        }
+        assert!(with_shared > 30, "{with_shared}");
+    }
+
+    #[test]
+    fn crossing_snap_respects_the_visit_budget() {
+        let p = Line::new(Coord { x: 0.0, y: 0.0 }, Coord { x: 1.0, y: 1.0 });
+        let q = Line::new(Coord { x: 0.0, y: 1.0 }, Coord { x: 1.0, y: 0.3 });
+        let segs = segments(&[
+            LineString::new(vec![p.start, p.end]),
+            LineString::new(vec![q.start, q.end]),
+        ]);
+        let mut coords = vec![p.start, p.end, q.start, q.end];
+        coords.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let rect = Rect::new(Coord { x: 0.0, y: 0.0 }, Coord { x: 1.0, y: 1.0 });
+        let snap = Snapper::new(
+            Some(rect),
+            None,
+            [&coords, &[]],
+            [Some(SegSource::Ready(&segs)), None],
+        );
+        let x = crate::crossing::proper_crossing(p, q).unwrap();
+        // As if i_overlay rounded the crossing one grid step off.
+        let c = Coord {
+            x: x.x + snap.step,
+            y: x.y,
+        };
+        assert_eq!(snap.snap_coord(c), x);
+        // Fewer visits left than the two candidates: the lookup is incomplete,
+        // so the vertex is not snapped at all, and the budget is spent.
+        snap.visits_left.set(1);
+        assert_eq!(snap.snap_coord(c), c);
+        assert_eq!(snap.visits_left.get(), 0);
+        assert_eq!(snap.snap_coord(c), c);
+    }
+
+    #[test]
+    fn interior_index_matches_intersects_off_the_boundary() {
+        use geo::Intersects;
+        let areas: MultiPolygon = wkt! {
+            MULTIPOLYGON(
+                ((0. 0.,10. 0.,10. 10.,0. 10.,0. 0.),(2. 2.,8. 2.,8. 8.,2. 8.,2. 2.)),
+                ((4. 4.,6. 4.,5. 6.,4. 4.)),
+                ((12. 0.,20. 3.,14. 9.,12. 0.))
+            )
+        };
+        let index = InteriorIndex::new(&areas);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = |lo: f64, hi: f64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        let mut points: Vec<Coord> = (0..5000)
+            .map(|_| Coord {
+                x: rnd(-2.0, 22.0),
+                y: rnd(-2.0, 12.0),
+            })
+            .collect();
+        // Rays through vertices exercise the half-open rule.
+        for y in [0.0, 2.0, 3.0, 4.0, 6.0, 8.0, 9.0, 10.0] {
+            points.extend((0..50).map(|_| Coord {
+                x: rnd(-2.0, 22.0),
+                y,
+            }));
+        }
+        let mut checked = 0;
+        for p in points {
+            let on_ring = areas
+                .iter()
+                .flat_map(|q| std::iter::once(q.exterior()).chain(q.interiors()))
+                .any(|r| r.intersects(&p));
+            if on_ring {
+                continue;
+            }
+            checked += 1;
+            assert_eq!(index.contains_interior(p), areas.intersects(&p), "{p:?}");
+        }
+        assert!(checked > 5000);
+    }
+
+    #[test]
+    fn snapper_step_is_i_overlays_grid_step() {
+        // Half-extents with log2 fractions on both sides of .5, above and below 1.
+        for half in [0.0087, 0.3, 1.7, 5.1, 18.4, 25.0, 40.0, 100.0] {
+            let a: Polygon = polygon![
+                (x: 0.0, y: 0.0), (x: 2.0 * half, y: 0.0),
+                (x: 2.0 * half, y: 1.3123456789 * half), (x: 0.0, y: 1.3123456789 * half),
+            ];
+            let b: Polygon = polygon![
+                (x: 0.1234567891 * half, y: 0.3333333 * half),
+                (x: 1.7123456 * half, y: 0.77777777 * half),
+                (x: half + 0.017 * half, y: 2.0 * half),
+            ];
+            let (a, b) = (MultiPolygon::new(vec![a]), MultiPolygon::new(vec![b]));
+            let out = boolean_op(&a, &b, OverlayOp::Intersection);
+            let rect = Rect::new(
+                Coord { x: 0.0, y: 0.0 },
+                Coord {
+                    x: 2.0 * half,
+                    y: 2.0 * half,
+                },
+            );
+            let step = Snapper::new(Some(rect), None, [&[], &[]], [None, None]).step;
+            let on_grid = |step: f64| {
+                out.iter().flat_map(|p| p.exterior().0.iter()).all(|c| {
+                    [c.x - half, c.y - half].iter().all(|d| {
+                        let q = d / step;
+                        (q - q.round()).abs() < 1e-3
+                    })
+                })
+            };
+            assert!(on_grid(step), "half {half}: output is off the step grid");
+            // A step twice as coarse would make the output off-grid, so `step` is
+            // i_overlay's step and not a finer one.
+            assert!(
+                !on_grid(2.0 * step),
+                "half {half}: step is finer than i_overlay's"
+            );
+        }
     }
 
     #[test]
