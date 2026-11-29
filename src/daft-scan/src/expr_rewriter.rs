@@ -367,13 +367,8 @@ mod tests {
     use super::*;
 
     fn pfield(transform: PartitionTransform) -> PartitionField {
-        let name = if matches!(transform, PartitionTransform::Identity) {
-            "i"
-        } else {
-            "i_part"
-        };
         PartitionField::new(
-            Field::new(name, DataType::Int64),
+            Field::new("i_part", DataType::Int64),
             Some(Field::new("i", DataType::Int64)),
             Some(transform),
         )
@@ -408,6 +403,12 @@ mod tests {
     #[test]
     fn identity_comparison_under_not_is_still_pushed_down() {
         let lt = resolved_col("i").lt(lit(10_i64)).not();
-        assert_eq!(pushed(&lt, PartitionTransform::Identity), 1);
+        let groups =
+            rewrite_predicate_for_partitioning(&lt, &[pfield(PartitionTransform::Identity)])
+                .unwrap();
+        let expected = resolved_col("i_part")
+            .lt(lit(10_i64).cast(&DataType::Int64))
+            .not();
+        assert_eq!(groups.partition_only_filter, vec![expected]);
     }
 }
