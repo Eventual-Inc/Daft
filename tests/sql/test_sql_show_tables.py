@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from daft import Catalog, Session, from_pydict
+from daft.catalog import Identifier
 
 
 @pytest.fixture
@@ -127,6 +128,46 @@ def test_show_tables_like_filters_table_names(sess_with_namespaces):
     res = sess_with_namespaces.sql("SHOW TABLES LIKE 'table1'").to_pydict()
     assert sorted(res["table"]) == ["table1", "table1"]
     assert sorted(res["namespace"]) == ["ns1", "ns2"]
+
+
+def test_show_tables_uses_current_namespace(sess_with_namespaces):
+    sess = sess_with_namespaces
+    sess.sql("USE cat1.ns1")
+
+    def tables(query):
+        result = sess.sql(query).to_pydict()
+        return sorted(zip(result["namespace"], result["table"]))
+
+    assert tables("SHOW TABLES") == [("ns1", "table1"), ("ns1", "table2")]
+    assert tables("SHOW TABLES LIKE 'table1'") == [("ns1", "table1")]
+    assert tables("SHOW TABLES IN cat1.ns2") == [("ns2", "table1")]
+    assert tables("SHOW TABLES IN cat1") == [("ns1", "table1"), ("ns1", "table2"), ("ns2", "table1")]
+
+    sess.sql("USE cat1")
+    assert tables("SHOW TABLES LIKE 'table1'") == [("ns1", "table1"), ("ns2", "table1")]
+
+
+def test_show_tables_current_namespace_with_custom_pattern(monkeypatch):
+    catalog = Catalog.from_pydict(name="cat1", tables={})
+
+    def list_tables(pattern):
+        # The catalog interprets LIKE as a table-name prefix.
+        assert pattern == "eve"
+        return [
+            Identifier("team", "prod", "events"),
+            Identifier("team", "events"),
+            Identifier("events"),
+        ]
+
+    monkeypatch.setattr(catalog, "_list_tables", list_tables)
+    sess = Session()
+    sess.attach_catalog(catalog)
+    sess.sql("USE cat1.team.prod")
+    assert sess.sql("SHOW TABLES LIKE 'eve'").to_pydict() == {
+        "catalog": ["cat1"],
+        "namespace": ["team.prod"],
+        "table": ["events"],
+    }
 
 
 def test_show_tables_like_with_qualified_pattern(sess_with_namespaces):

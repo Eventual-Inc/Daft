@@ -151,8 +151,17 @@ fn execute_show_tables(
         })?,
     };
 
-    // this returns identifiers which we need to split into our columns
-    let tables = catalog.list_tables(show_tables.pattern.as_deref())?;
+    let namespace = if show_tables.use_current_namespace {
+        sess.current_namespace()?
+    } else {
+        None
+    };
+    let mut tables = catalog.list_tables(show_tables.pattern.as_deref())?;
+    if let Some(namespace) = namespace.as_deref() {
+        // Catalogs interpret patterns differently. Compare identifier parts so
+        // choosing a namespace does not change the pattern passed to the catalog.
+        tables.retain(|table| table.qualifier() == Some(namespace));
+    }
 
     // these are typical `show` columns which are simplififed INFORMATION_SCHEMA.TABLES columns
     use daft_core::prelude::{DataType, Field, Schema};

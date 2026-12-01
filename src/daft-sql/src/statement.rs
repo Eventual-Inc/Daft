@@ -40,6 +40,7 @@ pub struct Set {
 pub struct ShowTables {
     pub catalog: Option<String>,
     pub pattern: Option<String>,
+    pub use_current_namespace: bool,
 }
 
 /// USE <catalog> [. <namespace>]
@@ -197,6 +198,7 @@ impl SQLPlanner<'_> {
         Ok(Statement::ShowTables(ShowTables {
             catalog,
             pattern: qualified_pattern,
+            use_current_namespace: show_options.show_in.is_none(),
         }))
     }
 
