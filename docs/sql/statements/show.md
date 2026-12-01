@@ -20,7 +20,7 @@ SHOW TABLES [ {FROM|IN} <catalog>[.<namespace>] ] [ LIKE <pattern> ]
 
 ## Examples
 
-Show tables in the current catalog.
+Show tables in the current catalog. After `USE my_catalog.public`, the result includes only tables in `public`. To request a catalog-wide listing from a connector that supports it, use `SHOW TABLES IN my_catalog`.
 
 ```sql
 SHOW TABLES;
