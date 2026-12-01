@@ -293,7 +293,7 @@ jobs:
         path: ./report-output
 
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -453,7 +453,7 @@ jobs:
         DAFT_RUNNER: ray
 
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -563,7 +563,7 @@ jobs:
       if: always()
       run: docker compose -f ./tests/integration/io/docker-compose/docker-compose.yml down --volumes || true
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -686,7 +686,7 @@ jobs:
   #       DAFT_RUNNER: ${{ matrix.daft-runner }}
   #       HF_TOKEN: ${{ secrets.ACTIONS_HF_TOKEN }}
   #   - name: Send Slack notification on failure
-  #     uses: slackapi/slack-github-action@v4.0.0
+  #     uses: slackapi/slack-github-action@v4.1.0
   #     if: ${{ failure() }}
   #     with:
   #       payload: |
@@ -787,7 +787,7 @@ jobs:
         DAFT_RUNNER: ${{ matrix.daft-runner }}
 
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -1058,7 +1058,7 @@ jobs:
         popd
 
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -1148,7 +1148,7 @@ jobs:
       env:
         DAFT_RUNNER: ${{ matrix.daft-runner }}
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -1225,7 +1225,7 @@ jobs:
   #       DAFT_RUNNER: ${{ matrix.daft-runner }}
   #       OPENAI_API_KEY: ${{ secrets.ACTIONS_OPENAI_API_KEY }}
   #   - name: Send Slack notification on failure
-  #     uses: slackapi/slack-github-action@v4.0.0
+  #     uses: slackapi/slack-github-action@v4.1.0
   #     if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
   #     env:
   #       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -1300,7 +1300,7 @@ jobs:
         DAFT_RUNNER: ray
 
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -1400,7 +1400,7 @@ jobs:
       env:
         DAFT_RUNNER: native
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -1482,7 +1482,7 @@ jobs:
         name: coverage-reports-rust-tests-${{ runner.os }}
         path: ./report-output
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -1654,7 +1654,7 @@ jobs:
       env:
         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -1752,7 +1752,7 @@ jobs:
         python -c 'import daft; from daft import *'
 
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -1826,7 +1826,7 @@ jobs:
         pre-commit run --all-files -v --hook-stage pre-commit --hook-stage manual
 
     - name: Send Slack notification on failure
-      uses: slackapi/slack-github-action@v4.0.0
+      uses: slackapi/slack-github-action@v4.1.0
       if: ${{ env.SLACK_WEBHOOK_URL && failure() && (github.event_name == 'push') }}
       env:
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
