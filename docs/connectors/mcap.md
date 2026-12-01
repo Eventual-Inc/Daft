@@ -2,6 +2,18 @@
 
 [MCAP](https://mcap.dev/) is an open-source container file format for multimodal log data, commonly used in robotics and autonomous systems. Daft can read MCAP files using [`daft.read_mcap()`][daft.io.read_mcap].
 
+## Inspect Topics
+
+Use [`daft.inspect_mcap()`][daft.io.inspect_mcap] to count messages and see
+their log and publish time bounds by file and topic. It uses the same native
+scan as `read_mcap` and projects only the columns needed for the summary.
+
+```python
+import daft
+
+daft.inspect_mcap("/recordings/*.mcap", topics=["/imu/data"]).show()
+```
+
 ## Basic Usage
 
 === "Local File"
