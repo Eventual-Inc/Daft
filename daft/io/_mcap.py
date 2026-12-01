@@ -191,6 +191,39 @@ class MCAPSource(DataSource):
 
 
 @PublicAPI
+def inspect_mcap(
+    path: str,
+    io_config: IOConfig | None = None,
+    start_time: int | None = None,
+    end_time: int | None = None,
+    topics: list[str] | None = None,
+) -> DataFrame:
+    """Summarize MCAP messages by file and topic without decoding their payloads.
+
+    Args:
+        path: MCAP file, directory, or glob.
+        io_config: Configuration for storage credentials and native I/O.
+        start_time: Inclusive lower bound for message log time.
+        end_time: Exclusive upper bound for message log time.
+        topics: Topic names to include.
+
+    Returns:
+        A DataFrame with one row per file and topic, containing `file_path`,
+        `topic`, `message_count`, and the first and last log and publish times.
+    """
+    messages = read_mcap(path, io_config=io_config, start_time=start_time, end_time=end_time, topics=topics).select(
+        col("source_path").alias("file_path"), "topic", "log_time", "publish_time"
+    )
+    return messages.groupby("file_path", "topic").agg(
+        col("log_time").count().alias("message_count"),
+        col("log_time").min().alias("first_log_time"),
+        col("log_time").max().alias("last_log_time"),
+        col("publish_time").min().alias("first_publish_time"),
+        col("publish_time").max().alias("last_publish_time"),
+    )
+
+
+@PublicAPI
 def read_mcap(
     path: str,
     io_config: IOConfig | None = None,

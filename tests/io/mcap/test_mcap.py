@@ -91,6 +91,36 @@ def mcap_bytes(times=(1, 2, 3), *, index_types=IndexType.ALL, payload=b"PAYLOAD-
     return output.getvalue()
 
 
+def test_inspect_mcap_groups_by_file_and_topic(tmp_path):
+    for name, log_times in (("first", (1, 2)), ("second", (3,))):
+        with (tmp_path / f"{name}.mcap").open("wb") as stream:
+            writer = MCAPWriter(stream)
+            writer.start()
+            for topic in ("/imu", "/camera"):
+                channel = writer.register_channel(topic=topic, message_encoding="raw", schema_id=0)
+                for time in log_times:
+                    writer.add_message(channel, time, b"\xff", time + 10)
+            writer.finish()
+
+    result = daft.inspect_mcap(str(tmp_path)).to_pylist()
+    by_group = {(os.path.basename(row["file_path"]), row["topic"]): row for row in result}
+    assert len(result) == 4
+    for name, count, first, last in (("first.mcap", 2, 1, 2), ("second.mcap", 1, 3, 3)):
+        for topic in ("/imu", "/camera"):
+            row = by_group[name, topic]
+            assert row["message_count"] == count
+            assert (row["first_log_time"], row["last_log_time"]) == (first, last)
+            assert (row["first_publish_time"], row["last_publish_time"]) == (first + 10, last + 10)
+
+    selection = daft.inspect_mcap(str(tmp_path), topics=["/imu"], start_time=2, end_time=3)
+    assert [(row["topic"], row["first_log_time"], row["message_count"]) for row in selection.to_pylist()] == [
+        ("/imu", 2, 1)
+    ]
+    empty = daft.inspect_mcap(str(tmp_path), topics=["/missing"])
+    assert empty.to_pylist() == []
+    assert empty.schema() == selection.schema()
+
+
 @pytest.fixture(scope="function")
 def mcap_dataset_path(tmp_path_factory):
     tmp_dir = tmp_path_factory.mktemp("mcap")

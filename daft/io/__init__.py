@@ -33,7 +33,7 @@ from daft.io._orc import read_orc
 from daft.io._sql import read_sql
 from daft.io._warc import read_warc
 from daft.io.huggingface import read_huggingface
-from daft.io._mcap import read_mcap
+from daft.io._mcap import inspect_mcap, read_mcap
 from daft.io.webdataset import read_webdataset
 from daft.io._range import _range
 from daft.io._files import from_files
@@ -75,6 +75,7 @@ __all__ = [
     "_range",
     "from_files",
     "from_glob_path",
+    "inspect_mcap",
     "read_avro",
     "read_blob",
     "read_csv",

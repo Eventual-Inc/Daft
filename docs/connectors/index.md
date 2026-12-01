@@ -380,6 +380,7 @@ See also [Apache Kafka](kafka.md) for detailed integration.
 | Function                           | Description                                  |
 |------------------------------------|----------------------------------------------|
 | [`read_mcap`][daft.io.read_mcap]   | Read MCAP files into a DataFrame             |
+| [`inspect_mcap`][daft.io.inspect_mcap] | Summarize MCAP messages by file and topic |
 
 See also [MCAP](mcap.md) for detailed integration.
 
