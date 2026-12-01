@@ -14,6 +14,29 @@ import daft
 daft.inspect_mcap("/recordings/*.mcap", topics=["/imu/data"]).show()
 ```
 
+### Replay a Time Window
+
+Use the first logged message as the time origin for a topic. For example,
+replay `/imu/data` from minute 10 up to minute 11 in a single recording:
+
+```python
+import daft
+
+path = "/recordings/session.mcap"
+topics = ["/imu/data"]
+minute_ns = 60 * 10**9
+
+for row in daft.inspect_mcap(path, topics=topics).to_pylist():
+    start = row["first_log_time"] + 10 * minute_ns
+    if start <= row["last_log_time"]:
+        daft.read_mcap(
+            row["file_path"],
+            topics=topics,
+            start_time=start,
+            end_time=start + minute_ns,
+        ).show()
+```
+
 ## Basic Usage
 
 === "Local File"
