@@ -48,6 +48,9 @@ def read_video_frames(
 
     Note:
         This function will stream the frames from all videos as a DataFrame of images.
+        A row limit on an unfiltered scan lets each video stop decoding after it
+        emits enough frames. A filter such as `daft.col("frame_index") < 10`
+        lets each decoder stop before frame 10, including when sampling by time.
         If you wish to load an entire video into a single row, this can be done with
         DataFrame.from_glob_path and url_download.
 
