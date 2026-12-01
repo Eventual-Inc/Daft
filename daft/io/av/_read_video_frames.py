@@ -11,6 +11,7 @@ import av
 
 from daft.daft import FileInfos, ImageMode
 from daft.datatype import DataType
+from daft.expressions.visitor import ExpressionVisitor
 from daft.file import File
 from daft.filesystem import glob_path_with_stats
 from daft.io import DataSource, DataSourceTask
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 
     from daft.daft import IOConfig
     from daft.dependencies import np
+    from daft.expressions import Expression
     from daft.io.pushdowns import Pushdowns
 
     _VideoFrameData: TypeAlias = np.typing.NDArray[Any]
@@ -50,6 +52,42 @@ class _VideoFrame:
     frame_duration: int | None
     is_key_frame: bool
     data: _VideoFrameData
+
+
+class _FrameIndexStop(ExpressionVisitor[int | None]):
+    """Find an exclusive frame index past which no row can match a predicate."""
+
+    def visit_col(self, name: str) -> None:
+        return None
+
+    def visit_lit(self, value: Any) -> None:
+        return None
+
+    def visit_alias(self, expr: Expression, alias: str) -> None:
+        return None
+
+    def visit_cast(self, expr: Expression, dtype: DataType) -> None:
+        return None
+
+    def visit_coalesce(self, args: list[Expression]) -> None:
+        return None
+
+    def visit_function(self, name: str, args: list[Expression]) -> int | None:
+        if name == "and":
+            bounds = (self.visit(arg) for arg in args)
+            return min((bound for bound in bounds if bound is not None), default=None)
+        if name in ("less_than", "less_than_or_equal"):
+            index, bound = args
+        elif name in ("greater_than", "greater_than_or_equal"):
+            bound, index = args
+        else:
+            return None
+        if index.column_name() != "frame_index" or not bound.is_literal():
+            return None
+        value = bound.as_py()
+        if not isinstance(value, int) or isinstance(value, bool):
+            return None
+        return value + 1 if name in ("less_than_or_equal", "greater_than_or_equal") else value
 
 
 @dataclass
@@ -102,6 +140,16 @@ class _VideoFramesSource(DataSource):
                 yield from file_infos.file_paths
 
     async def get_tasks(self, pushdowns: Pushdowns) -> AsyncIterator[DataSourceTask]:
+        # The scan bridge still evaluates the full predicate. Applying its
+        # row limit before residual filtering could discard later matches.
+        limit = pushdowns.limit if pushdowns.filters is None else None
+        frame_stop = None
+        if pushdowns.filters is not None:
+            try:
+                frame_stop = _FrameIndexStop().visit(pushdowns.filters)
+            except ValueError:
+                # Some expression kinds do not support the visitor.
+                pass
         for path in self._list_file_paths():
             yield _VideoFramesSourceTask(
                 path=path,
@@ -110,6 +158,8 @@ class _VideoFramesSource(DataSource):
                 is_key_frame=self.is_key_frame,
                 io_config=self.io_config,
                 sample_interval_seconds=self.sample_interval_seconds,
+                frame_stop=frame_stop,
+                limit=limit,
             )
 
 
@@ -123,6 +173,8 @@ class _VideoFramesSourceTask(DataSourceTask):
     is_key_frame: bool | None
     io_config: IOConfig | None
     sample_interval_seconds: float | None = None
+    frame_stop: int | None = None
+    limit: int | None = None
 
     _max_partition_size = 10 * 1024 * 1024  # 10 MB
 
@@ -159,8 +211,9 @@ class _VideoFramesSourceTask(DataSourceTask):
             frame_iter = container.decode(stream)
 
             frame_index: int = 0
+            remaining = self.limit
             frame: VideoFrame
-            while True:
+            while remaining != 0 and (self.frame_stop is None or frame_index < self.frame_stop):
                 try:
                     frame = next(frame_iter)
                 except (av.EOFError, StopIteration):
@@ -184,6 +237,8 @@ class _VideoFramesSourceTask(DataSourceTask):
                                 next_sample_time += sample_interval
 
                 if should_emit:
+                    if remaining is not None:
+                        remaining -= 1
                     reformatted = frame.reformat(
                         width=self.image_width,
                         height=self.image_height,
