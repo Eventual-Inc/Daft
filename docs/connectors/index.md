@@ -344,6 +344,7 @@ See also [ORC Files](orc.md) for schema and file-reading behavior.
 | Function                                       | Description                                                    |
 |------------------------------------------------|----------------------------------------------------------------|
 | [`read_webdataset`][daft.io.read_webdataset]   | Read multimodal WebDataset TAR shards into a DataFrame          |
+| [`write_webdataset`][daft.dataframe.DataFrame.write_webdataset] | Write a DataFrame as WebDataset TAR shards        |
 
 See also [WebDataset](webdataset.md) for format details and lazy media reads.
 
