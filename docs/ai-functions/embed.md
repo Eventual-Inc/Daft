@@ -86,6 +86,41 @@ df = df.with_column(
 )
 ```
 
+### Embeddings with AssetFeed
+
+[AssetFeed](https://assetfeed.com/models/embeddings) hosts an OpenAI-compatible embeddings endpoint, so it works through the `openai` provider with a custom `base_url`. Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys).
+
+```python
+import os
+
+import daft
+from daft.functions import embed_text
+
+daft.set_provider(
+    "openai",
+    base_url="https://api.assetfeed.com/api/v1/models",
+    api_key=os.environ["ASSETFEED_API_KEY"],
+)
+
+df = daft.from_pydict({"text": ["Hello World"]})
+
+df = df.with_column(
+    "embeddings",
+    embed_text(
+        daft.col("text"),
+        provider="openai",
+        model="assetfeed/assetfeed-embed-v1",
+        batch_size=64,
+        extra_body={"input_type": "document"},
+    ),
+)
+```
+
+- Daft reads the vector size from the server on the first call, so do not pass `dimensions`.
+- The endpoint accepts up to 64 inputs per request. The default `batch_size` is 64; keep it at or below 64 when you pass your own options, as in the example above.
+- `input_type` is an AssetFeed request field. Use `"document"` for the texts you store and `"query"` for search queries.
+- Documents are truncated at 1,024 tokens and queries at 512 tokens.
+
 ## Image Embeddings
 
 The `embed_image` function generates embeddings from images using vision models. Daft natively supports images with the [Image DataType](../modalities/images.md), making multimodal preprocessing straightforward with built-in utilities like `decode_image`, `convert_image`, and `resize`.
