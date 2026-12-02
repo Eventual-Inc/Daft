@@ -88,16 +88,17 @@ df = df.with_column(
 
 ### Embeddings with AssetFeed
 
-[AssetFeed](https://assetfeed.com/models/embeddings) hosts an OpenAI-compatible embeddings endpoint, so it works through the `openai` provider with a custom `base_url`. Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys).
+[AssetFeed](https://assetfeed.com/models/embeddings) hosts an OpenAI-compatible embeddings endpoint, so it works through the `openai` provider with a custom `base_url`. The example passes its own provider instance to `embed_text`, so it does not change the `openai` provider that other examples use. Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys).
 
 ```python
 import os
 
 import daft
+from daft.ai.openai.provider import OpenAIProvider
 from daft.functions import embed_text
 
-daft.set_provider(
-    "openai",
+assetfeed = OpenAIProvider(
+    name="assetfeed",
     base_url="https://api.assetfeed.com/api/v1/models",
     api_key=os.environ["ASSETFEED_API_KEY"],
 )
@@ -108,12 +109,13 @@ df = df.with_column(
     "embeddings",
     embed_text(
         daft.col("text"),
-        provider="openai",
+        provider=assetfeed,
         model="assetfeed/assetfeed-embed-v1",
         batch_size=64,
         extra_body={"input_type": "document"},
     ),
 )
+df.show()
 ```
 
 - Daft probes the server for the vector size when the expression is built, so do not pass `dimensions`: for a model Daft does not know, it raises a `KeyError`.
