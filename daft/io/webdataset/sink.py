@@ -10,6 +10,7 @@ from daft.datatype import DataType
 from daft.dependencies import pafs
 from daft.filesystem import _resolve_paths_and_filesystem, get_protocol_from_path
 from daft.io.sink import DataSink, WriteResult
+from daft.io.webdataset._webdataset import _JSON_EXTENSIONS, _field_extension
 from daft.recordbatch.micropartition import MicroPartition
 from daft.schema import Schema
 
@@ -25,7 +26,16 @@ def _read_file_bytes(value: File) -> bytes:
         return file.read()
 
 
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(value).encode("utf-8")
+
+
 def _member_encoder(dtype: DataType, column: str) -> Callable[[object], bytes]:
+    # JSON sidecars are decoded eagerly by the reader regardless of their JSON shape, so
+    # they must be written as JSON even when the column holds a scalar (e.g. a string,
+    # which would otherwise lose its quotes and fail json.loads on read).
+    if _field_extension(column) in _JSON_EXTENSIONS:
+        return _json_bytes
     if dtype.is_binary() or dtype.is_fixed_size_binary():
         return bytes
     if dtype.is_string():
@@ -35,7 +45,7 @@ def _member_encoder(dtype: DataType, column: str) -> Callable[[object], bytes]:
     if dtype.is_file():
         return _read_file_bytes
     if dtype.is_struct() or dtype.is_list() or dtype.is_fixed_size_list() or dtype.is_map():
-        return lambda value: json.dumps(value).encode("utf-8")
+        return _json_bytes
     raise ValueError(
         f"WebDataset column {column!r} has unsupported type {dtype}. Supported types are binary, "
         "string, numeric, file, and JSON-like (struct, list, map) columns."
@@ -44,6 +54,7 @@ def _member_encoder(dtype: DataType, column: str) -> Callable[[object], bytes]:
 
 def _member_columns(schema: Schema) -> list[tuple[str, Callable[[object], bytes]]]:
     encoders = []
+    seen_lower: dict[str, str] = {}
     for field in schema:
         if field.name == "__url__":
             continue
@@ -56,6 +67,15 @@ def _member_columns(schema: Schema) -> list[tuple[str, Callable[[object], bytes]
                 f"Invalid WebDataset column name {field.name!r}: column names become TAR member "
                 "suffixes and must be non-empty and contain no '/'"
             )
+        # The reader lowercases member suffixes, so columns that differ only by case would
+        # collide into a duplicate field and make the shard unreadable.
+        lowered = field.name.lower()
+        if lowered in seen_lower:
+            raise ValueError(
+                f"WebDataset column names {seen_lower[lowered]!r} and {field.name!r} collide after "
+                "lowercasing; the reader treats member suffixes case-insensitively"
+            )
+        seen_lower[lowered] = field.name
         encoders.append((field.name, _member_encoder(field.dtype, field.name)))
     return encoders
 
@@ -124,7 +144,7 @@ class WebDatasetSink(DataSink[str]):
             archive.close()
             bytes_written = stream.tell()
             stream.close()
-            result_path = shard_path if protocol == "file" else f"{protocol}://{shard_path}"
+            result_path = shard_path if protocol == "file" or "://" in shard_path else f"{protocol}://{shard_path}"
             result = WriteResult(result_path, bytes_written=bytes_written, rows_written=shard_samples)
             archive = None
             stream = None
@@ -151,6 +171,10 @@ class WebDatasetSink(DataSink[str]):
                             f"Duplicate WebDataset sample key {key!r} within a shard; sample keys must be unique per shard"
                         )
                     seen_keys.add(key)
+                    if all(row[name] is None for name, _ in encoders):
+                        raise ValueError(
+                            f"WebDataset sample {key!r} has no non-null members; a sample must contain at least one field"
+                        )
                     for name, encode in encoders:
                         value = row[name]
                         if value is None:
@@ -169,10 +193,16 @@ class WebDatasetSink(DataSink[str]):
             if archive is not None:
                 yield flush()
         finally:
-            if archive is not None:
-                archive.close()
             if stream is not None:
+                # An open stream means this shard never finished. Close it and remove the
+                # partial file so retries and directory reads don't pick up partial samples.
+                if archive is not None:
+                    archive.close()
                 stream.close()
+                try:
+                    fs.delete_file(shard_path)
+                except OSError:
+                    pass
 
     def finalize(self, write_results: list[WriteResult[str]]) -> MicroPartition:
         if not write_results:

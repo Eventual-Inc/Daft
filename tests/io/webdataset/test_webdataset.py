@@ -360,6 +360,36 @@ def test_write_webdataset_rejects_duplicate_keys(tmp_path: Path) -> None:
         df.write_webdataset(str(tmp_path / "output"))
 
 
+def test_write_webdataset_rejects_case_colliding_columns(tmp_path: Path) -> None:
+    df = daft.from_pydict({"txt": ["x"], "TXT": ["y"]})
+    with pytest.raises(RuntimeError, match="collide after lowercasing"):
+        df.write_webdataset(str(tmp_path / "output"))
+
+
+def test_write_webdataset_rejects_all_null_sample(tmp_path: Path) -> None:
+    df = daft.from_pydict({"__key__": ["a", "b"], "txt": ["hello", None], "jpg": [b"image-a", None]})
+    with pytest.raises(RuntimeError, match="no non-null members"):
+        df.write_webdataset(str(tmp_path / "output"))
+
+
+def test_write_webdataset_json_scalar_round_trip(tmp_path: Path) -> None:
+    df = daft.from_pydict({"__key__": ["a", "b"], "caption.json": ["hello", "world"]})
+    output_dir = tmp_path / "output"
+    df.write_webdataset(str(output_dir))
+
+    result = daft.read_webdataset(str(output_dir)).sort("__key__").collect().to_pydict()
+    assert result["caption.json"] == ["hello", "world"]
+
+
+def test_write_webdataset_removes_partial_shard_on_failure(tmp_path: Path) -> None:
+    df = daft.from_pydict({"__key__": ["a", "a"], "txt": ["x", "y"]})
+    output_dir = tmp_path / "output"
+    with pytest.raises(RuntimeError, match="Duplicate WebDataset sample key"):
+        df.write_webdataset(str(output_dir))
+
+    assert list(output_dir.glob("*.tar")) == []
+
+
 def test_write_webdataset_rejects_non_string_key_column(tmp_path: Path) -> None:
     df = daft.from_pydict({"__key__": [1, 2], "txt": ["x", "y"]})
     with pytest.raises(RuntimeError, match="'__key__' must be a string"):
