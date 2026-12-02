@@ -116,8 +116,8 @@ df = df.with_column(
 )
 ```
 
-- Daft reads the vector size from the server on the first call, so do not pass `dimensions`.
-- The endpoint accepts up to 64 inputs per request. The default `batch_size` is 64; keep it at or below 64 when you pass your own options, as in the example above.
+- Daft probes the server for the vector size when the expression is built, so do not pass `dimensions`: for a model Daft does not know, it raises a `KeyError`.
+- The endpoint accepts up to 64 inputs per request, and Daft sends each batch of rows as one request. Set `batch_size` to 64 or lower, as in the example above.
 - `input_type` is an AssetFeed request field. Use `"document"` for the texts you store and `"query"` for search queries.
 - Documents are truncated at 1,024 tokens and queries at 512 tokens.
 
