@@ -243,6 +243,7 @@ def set_execution_config(
     flight_shuffle_dirs: list[str] | None = None,
     flight_shuffle_compression: str | None = None,
     enable_multi_glob_path_tasks: bool | None = None,
+    flight_connect_timeout_ms: int | None = None,
 ) -> DaftContext:
     """Globally sets various configuration parameters which control various aspects of Daft execution.
 
@@ -291,6 +292,10 @@ def set_execution_config(
         flight_shuffle_dirs: Directories to use for flight shuffle. Defaults to ["/tmp"]. Must not be empty.
         flight_shuffle_compression: Arrow IPC compression for flight shuffle spill files. One of "lz4", "zstd", or "none". Defaults to "lz4". Pass "none" to disable compression; passing Python None leaves the current config unchanged.
         enable_multi_glob_path_tasks: Whether to create multiple glob path tasks in Ray Runner to achieve parallel glob. Defaults to False.
+        flight_connect_timeout_ms: Timeout in milliseconds for establishing Flight shuffle connections. Must be greater than 0.
+            Defaults to 30000, or DAFT_FLIGHT_CONNECT_TIMEOUT_MS if set to a positive integer before context initialization.
+            An explicit value overrides the environment variable; None leaves the current setting unchanged.
+            Does not limit RPC or Flight stream duration.
     """
     # Replace values in the DaftExecutionConfig with user-specified overrides
     ctx = get_context()
@@ -332,6 +337,7 @@ def set_execution_config(
             flight_shuffle_dirs=flight_shuffle_dirs,
             flight_shuffle_compression=flight_shuffle_compression,
             enable_multi_glob_path_tasks=enable_multi_glob_path_tasks,
+            flight_connect_timeout_ms=flight_connect_timeout_ms,
         )
 
         ctx._ctx._daft_execution_config = new_daft_execution_config

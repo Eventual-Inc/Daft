@@ -123,6 +123,7 @@ impl PyDaftExecutionConfig {
         flight_shuffle_dirs=None,
         flight_shuffle_compression=None,
         enable_multi_glob_path_tasks=None,
+        flight_connect_timeout_ms=None,
     ))]
     fn with_config_values(
         &self,
@@ -160,6 +161,7 @@ impl PyDaftExecutionConfig {
         flight_shuffle_dirs: Option<Vec<String>>,
         flight_shuffle_compression: Option<&str>,
         enable_multi_glob_path_tasks: Option<bool>,
+        flight_connect_timeout_ms: Option<u64>,
     ) -> PyResult<Self> {
         let mut config = self.config.as_ref().clone();
 
@@ -309,6 +311,15 @@ impl PyDaftExecutionConfig {
 
         if let Some(enable_multi_glob_path_tasks) = enable_multi_glob_path_tasks {
             config.enable_multi_glob_path_tasks = enable_multi_glob_path_tasks;
+        }
+
+        if let Some(flight_connect_timeout_ms) = flight_connect_timeout_ms {
+            if flight_connect_timeout_ms == 0 {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                    "flight_connect_timeout_ms must be greater than 0",
+                ));
+            }
+            config.flight_connect_timeout_ms = flight_connect_timeout_ms;
         }
 
         Ok(Self {
@@ -472,6 +483,11 @@ impl PyDaftExecutionConfig {
     #[getter]
     fn flight_shuffle_compression(&self) -> PyResult<Option<&str>> {
         Ok(self.config.flight_shuffle_compression.as_deref())
+    }
+
+    #[getter]
+    fn flight_connect_timeout_ms(&self) -> PyResult<u64> {
+        Ok(self.config.flight_connect_timeout_ms)
     }
 }
 
