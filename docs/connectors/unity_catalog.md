@@ -92,7 +92,7 @@ See also [Delta Lake](../connectors/delta_lake.md) for more information about ho
 
 ## Downloading files in Unity Catalog volumes
 
-Daft supports downloading from Unity Catalog volumes using [`Expression.download()`][daft.expressions.expressions.download]. File paths that start with `vol+dbfs:/` or `dbfs:/` will be downloaded using the configurations in [`IOConfig.unity`][daft.daft.IOConfig.unity]. These configurations can be created using `UnityCatalog.to_io_config`, or automatically derived from the global session.
+Daft supports downloading from Unity Catalog volumes using [`Expression.download()`][daft.expressions.expressions.Expression.download]. File paths that start with `vol+dbfs:/` or `dbfs:/` will be downloaded using the configurations in [`IOConfig.unity`][daft.daft.IOConfig.unity]. These configurations can be created using `UnityCatalog.to_io_config`, or automatically derived from the global session.
 
 === "🐍 Python"
 
