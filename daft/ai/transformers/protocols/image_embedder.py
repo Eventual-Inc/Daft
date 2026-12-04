@@ -65,6 +65,10 @@ class TransformersImageEmbedder(ImageEmbedder):
         ).to(self.device)
         self.processor = AutoProcessor.from_pretrained(model_name_or_path, trust_remote_code=True, use_fast=True)
         self.embed_options: EmbedImageOptions = embed_options
+        # Joint image-text models (e.g. CLIP) expose `get_image_features`, which returns the projected
+        # embedding. Plain vision backbones loaded through AutoModel (e.g. DINOv2, ViT) don't, so we call their
+        # forward pass instead and pool the output.
+        self.uses_image_features = callable(getattr(self.model, "get_image_features", None))
 
     def embed_image(self, images: list[Image]) -> list[Embedding]:
         # TODO(desmond): There's potential for image decoding and processing on the GPU with greater
@@ -74,6 +78,35 @@ class TransformersImageEmbedder(ImageEmbedder):
         pixel_values = processed["pixel_values"].to(self.device)
 
         with torch.inference_mode():
-            output = self.model.get_image_features(pixel_values)
-            embeddings = output if isinstance(output, torch.Tensor) else output.pooler_output
+            if self.uses_image_features:
+                output = self.model.get_image_features(pixel_values)
+            else:
+                output = self.model(pixel_values=pixel_values)
+            embeddings = _pool_image_embeddings(output)
         return embeddings.cpu().numpy().tolist()
+
+
+def _pool_image_embeddings(output: Any) -> torch.Tensor:
+    """Reduces a model output to one embedding per image, with shape (batch_size, dim).
+
+    Tries, in order: a bare tensor, `pooler_output`, then the first ([CLS]) token of `last_hidden_state`.
+    """
+    if isinstance(output, torch.Tensor):
+        embeddings = output
+    elif getattr(output, "pooler_output", None) is not None:
+        embeddings = output.pooler_output
+    elif isinstance(getattr(output, "last_hidden_state", None), torch.Tensor) and output.last_hidden_state.ndim == 3:
+        embeddings = output.last_hidden_state[:, 0]
+    else:
+        raise TypeError(
+            f"Unable to derive image embeddings from model output of type {type(output).__name__}. "
+            "Expected a tensor, a `pooler_output`, or a `last_hidden_state` of shape (batch_size, seq_len, hidden_size)."
+        )
+
+    if not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 2:
+        shape = tuple(embeddings.shape) if isinstance(embeddings, torch.Tensor) else type(embeddings).__name__
+        raise TypeError(
+            f"Expected image embeddings of shape (batch_size, dim) from model output of type "
+            f"{type(output).__name__}, got {shape}."
+        )
+    return embeddings
