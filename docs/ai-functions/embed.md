@@ -141,6 +141,10 @@ df.show()
 
     When working with images for embedding, it's important to preprocess them to the right size and format. Be sure to check the model card for specific requirements regarding image format, size, and normalization.
 
+!!! note "Supported Transformers models"
+
+    With `provider="transformers"`, `embed_image` works with joint image-text models such as CLIP (which embed through `get_image_features`), and with plain vision backbones such as DINOv2 (e.g. `model="facebook/dinov2-small"`) and ViT. For backbones, Daft uses the model's pooled output, falling back to the first ([CLS]) token of the last hidden state. Models that only output spatial feature maps are not supported.
+
 ## Semantic Search with Cosine Distance
 
 Once you have embeddings, you can use cosine distance to find similar items. This example demonstrates a simple RAG (Retrieval-Augmented Generation) pattern where we find the most relevant documents for a query.
