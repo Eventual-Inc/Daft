@@ -766,8 +766,12 @@ jobs:
           rm -rf daft
     - name: Install ODBC Driver 18 for SQL Server
       run: |
-        curl https://packages.microsoft.com/keys/microsoft.asc | sudo apt-key add -
-        sudo add-apt-repository https://packages.microsoft.com/ubuntu/$(lsb_release -rs)/prod
+        . /etc/os-release
+        repo_package=$(mktemp --suffix=.deb)
+        trap 'rm -f -- "$repo_package"' EXIT
+        curl --fail --silent --show-error --location --output "$repo_package" \
+          "https://packages.microsoft.com/config/ubuntu/$VERSION_ID/packages-microsoft-prod.deb"
+        sudo dpkg -i "$repo_package"
         sudo apt-get update
         sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
     - name: Spin up services
