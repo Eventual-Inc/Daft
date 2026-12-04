@@ -399,7 +399,7 @@ The `prompt` function supports multiple file input methods depending on the prov
 
 - **PDF files**: Passed directly as file inputs (native OpenAI support)
 - **Text files** (Markdown, HTML, CSV, etc.): Content is automatically extracted and injected into prompts
-- **Images**: Supported via `daft.DataType.Image()` or file paths
+- **Images**: Supported via `daft.DataType.image()` or file paths
 
 #### PDF Files
 
