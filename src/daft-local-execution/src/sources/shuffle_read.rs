@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -31,6 +32,7 @@ pub struct ShuffleReadSource {
     local_address: String,
     schema: SchemaRef,
     num_parallel_tasks: usize,
+    flight_connect_timeout: Duration,
 }
 
 impl ShuffleReadSource {
@@ -54,6 +56,7 @@ impl ShuffleReadSource {
             local_address,
             schema,
             num_parallel_tasks,
+            flight_connect_timeout: Duration::from_millis(cfg.flight_connect_timeout_ms),
         }
     }
 
@@ -125,10 +128,11 @@ impl ShuffleReadSource {
         let local_server = self.local_server;
         let local_address = self.local_address.clone();
         let schema = self.schema;
+        let flight_connect_timeout = self.flight_connect_timeout;
 
         let io_runtime = get_io_runtime(true);
         io_runtime.spawn(async move {
-            let client_manager = FlightClientManager::new();
+            let client_manager = FlightClientManager::new(flight_connect_timeout);
             let mut task_set = JoinSet::new();
             let mut pending_tasks: VecDeque<(InputId, Vec<FlightShuffleReadInput>)> = VecDeque::new();
             let mut input_id_pending_counts: HashMap<InputId, usize> = HashMap::new();

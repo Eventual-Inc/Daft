@@ -1,6 +1,6 @@
 pub mod flight_client;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use common_error::DaftResult;
 use daft_core::prelude::SchemaRef;
@@ -13,11 +13,15 @@ use crate::client::flight_client::ShuffleFlightClient;
 #[derive(Clone)]
 pub struct FlightClientManager {
     clients: Arc<Mutex<HashMap<String, Arc<Mutex<ShuffleFlightClient>>>>>,
+    connect_timeout: Duration,
 }
 
 impl FlightClientManager {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(connect_timeout: Duration) -> Self {
+        Self {
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            connect_timeout,
+        }
     }
 
     pub async fn fetch_partition(
@@ -34,6 +38,7 @@ impl FlightClientManager {
                 .or_insert_with(|| {
                     Arc::new(Mutex::new(ShuffleFlightClient::new(
                         server_address.to_string(),
+                        self.connect_timeout,
                     )))
                 })
                 .clone()
@@ -46,13 +51,5 @@ impl FlightClientManager {
             .await?
             .boxed();
         Ok(stream)
-    }
-}
-
-impl Default for FlightClientManager {
-    fn default() -> Self {
-        Self {
-            clients: Arc::new(Mutex::new(HashMap::new())),
-        }
     }
 }

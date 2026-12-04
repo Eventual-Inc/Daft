@@ -152,6 +152,7 @@ pub struct DaftExecutionConfig {
     pub dynamic_batching_strategy: String,
     pub flight_shuffle_dirs: Vec<String>,
     pub flight_shuffle_compression: Option<String>,
+    pub flight_connect_timeout_ms: u64,
     pub enable_multi_glob_path_tasks: bool,
 }
 
@@ -199,12 +200,14 @@ impl Default for DaftExecutionConfig {
             dynamic_batching_strategy: "auto".to_string(),
             flight_shuffle_dirs: vec!["/tmp".to_string()],
             flight_shuffle_compression: Some("lz4".to_string()),
+            flight_connect_timeout_ms: 30_000,
             enable_multi_glob_path_tasks: false,
         }
     }
 }
 
 impl DaftExecutionConfig {
+    const ENV_DAFT_FLIGHT_CONNECT_TIMEOUT_MS: &'static str = "DAFT_FLIGHT_CONNECT_TIMEOUT_MS";
     const ENV_DAFT_SHUFFLE_ALGORITHM: &'static str = "DAFT_SHUFFLE_ALGORITHM";
     const ENV_DAFT_SCANTASK_MAX_PARALLEL: &'static str = "DAFT_SCANTASK_MAX_PARALLEL";
     const ENV_DAFT_NATIVE_PARQUET_WRITER: &'static str = "DAFT_NATIVE_PARQUET_WRITER";
@@ -219,6 +222,15 @@ impl DaftExecutionConfig {
     #[must_use]
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
+
+        if let Some(val) = parse_number_from_env(
+            Self::ENV_DAFT_FLIGHT_CONNECT_TIMEOUT_MS,
+            cfg.flight_connect_timeout_ms,
+        )
+        .filter(|val| *val > 0)
+        {
+            cfg.flight_connect_timeout_ms = val;
+        }
 
         if let Some(val) = parse_string_from_env(Self::ENV_DAFT_SHUFFLE_ALGORITHM, true) {
             cfg.shuffle_algorithm = val;

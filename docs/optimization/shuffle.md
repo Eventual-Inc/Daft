@@ -84,6 +84,12 @@ Arrow IPC compression for the spill files. One of `"lz4"` (the default), `"zstd"
 
 Set `"none"` only if you're CPU-bound on very fast storage — for example, several local NVMe drives whose aggregate bandwidth outruns what the CPU can compress through.
 
+### `flight_connect_timeout_ms`
+
+Maximum time in milliseconds to establish a Flight shuffle connection. Defaults to `30000` (30 seconds). This does not limit RPC or Flight stream duration.
+
+Set it with `daft.set_execution_config(flight_connect_timeout_ms=5000)`, or set `DAFT_FLIGHT_CONNECT_TIMEOUT_MS` before the Daft context is initialized. An explicit Python value overrides the environment variable; `None` leaves the current setting unchanged. Python values must be positive integers. An unset, invalid, or zero environment value falls back to 30 seconds.
+
 ## Choosing between algorithms
 
 For most queries, leave `shuffle_algorithm="auto"`. Override when:
