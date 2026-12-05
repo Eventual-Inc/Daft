@@ -306,8 +306,22 @@ See also [Files](files.md) for detailed usage.
 
 | Function                                            | Description                                              |
 |-----------------------------------------------------|----------------------------------------------------------|
-| [`read_json`][daft.io.read_json]                    | Read a JSON file or multiple JSON files into a DataFrame |
-| [`write_json`][daft.dataframe.DataFrame.write_json] | Write a DataFrame to JSON files                          |
+| [`read_json`][daft.io.read_json]                    | Read newline-delimited JSON files into a DataFrame        |
+| [`write_json`][daft.dataframe.DataFrame.write_json] | Write a DataFrame to newline-delimited JSON files          |
+
+Use one JSON object per line, without surrounding square brackets or commas between objects. For example, save this as `events.jsonl`:
+
+```json
+{"id": 1, "event": "open"}
+{"id": 2, "event": "close"}
+```
+
+```python
+import daft
+
+df = daft.read_json("events.jsonl")
+df.show()
+```
 
 ### Parquet
 
