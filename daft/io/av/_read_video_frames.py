@@ -166,6 +166,10 @@ class _VideoFramesSourceTask(DataSourceTask):
                 except (av.EOFError, StopIteration):
                     break
 
+                if self.is_key_frame is False and frame.key_frame:
+                    frame_index += 1
+                    continue
+
                 frame_time = frame.time
                 should_emit = True
 
