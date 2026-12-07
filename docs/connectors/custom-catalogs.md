@@ -187,6 +187,6 @@ For complete API documentation, see the [Catalogs & Tables API reference](../api
 
 Other built-in implementations for reference:
 
-- [Unity Catalog](https://github.com/Eventual-Inc/Daft/blob/main/daft/catalog/__unity.py) - read-only, simplest implementation
+- [Unity Catalog](https://github.com/Eventual-Inc/Daft/blob/main/daft/catalog/__unity/_catalog.py) - read-only, simplest implementation
 - [AWS Glue Catalog](https://github.com/Eventual-Inc/Daft/blob/main/daft/catalog/__glue.py) - AWS Glue metadata service
 - [PostgreSQL Catalog](https://github.com/Eventual-Inc/Daft/blob/main/daft/catalog/__postgres.py) - full read/write with PostgreSQL
