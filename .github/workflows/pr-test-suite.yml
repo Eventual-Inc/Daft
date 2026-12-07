@@ -705,7 +705,8 @@ jobs:
   #       webhook-type: incoming-webhook
 
   integration-test-sql:
-    runs-on: ubuntu-latest
+    # The ODBC setup uses apt-key, which is unavailable after Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: [skipcheck, integration-test-build]
     if: ${{ needs.skipcheck.outputs.skip == 'false' }}
