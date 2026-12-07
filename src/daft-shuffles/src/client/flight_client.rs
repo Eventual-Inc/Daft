@@ -2,6 +2,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use arrow_flight::{Ticket, client::FlightClient, decode::FlightRecordBatchStream};
@@ -22,20 +23,24 @@ enum ClientState {
 
 pub struct ShuffleFlightClient {
     inner: ClientState,
+    connect_timeout: Duration,
 }
 
 impl ShuffleFlightClient {
-    pub fn new(address: String) -> Self {
+    pub fn new(address: String, connect_timeout: Duration) -> Self {
         Self {
             inner: ClientState::Uninitialized(address),
+            connect_timeout,
         }
     }
 
     async fn connect(&mut self) -> DaftResult<(&str, &mut FlightClient)> {
         if let ClientState::Uninitialized(address) = &mut self.inner {
-            let endpoint = Endpoint::from_shared(address.clone()).map_err(|e| {
-                DaftError::External(format!("Failed to create endpoint: {:?}", e).into())
-            })?;
+            let endpoint = Endpoint::from_shared(address.clone())
+                .map_err(|e| {
+                    DaftError::External(format!("Failed to create endpoint: {:?}", e).into())
+                })?
+                .connect_timeout(self.connect_timeout);
             let channel = endpoint.connect().await.map_err(|e| {
                 DaftError::External(format!("Failed to connect to endpoint: {:?}", e).into())
             })?;
