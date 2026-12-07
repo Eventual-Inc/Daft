@@ -9,7 +9,7 @@ import pytest
 import sqlalchemy
 
 import daft
-from daft.io._sql import SQLDataSink
+from daft.io._sql import SQLDataSink, _sqlite_url_timeout
 
 pytest.importorskip("adbc_driver_sqlite")
 
@@ -56,7 +56,7 @@ def test_write_sql_adbc_write_modes(sqlite_url, write_mode):
     new_df = daft.from_pydict({"id": [2], "name": ["B"]})
 
     if write_mode == "fail":
-        with pytest.raises(ValueError, match="Table .* already exists"):
+        with pytest.raises(ValueError, match=r"Table .* already exists"):
             new_df.write_sql("users", sqlite_url, write_mode=write_mode, backend="adbc")
         assert _read("users", sqlite_url) == {"id": [1], "name": ["A"]}
     elif write_mode == "append":
@@ -122,8 +122,6 @@ def test_write_sql_adbc_concurrent_sqlite_writers_wait_for_lock(sqlite_url):
     ],
 )
 def test_sqlite_url_timeout(url, expected):
-    from daft.io._sql import _sqlite_url_timeout
-
     assert _sqlite_url_timeout(url) == expected
 
 

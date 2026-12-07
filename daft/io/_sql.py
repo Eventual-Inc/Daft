@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import parse_qs
 
 from daft import Schema, context, from_pydict
 from daft.api_annotations import PublicAPI
@@ -550,8 +551,6 @@ class SQLDataSink(DataSink[dict[str, Any] | None]):
 
 def _sqlite_url_timeout(url: Any, default: float = 5.0) -> float:
     """Return the ``timeout`` query parameter of a ``sqlite://`` URL in seconds, or ``default``."""
-    from urllib.parse import parse_qs
-
     if not isinstance(url, str) or "?" not in url:
         return default
     values = parse_qs(url.split("?", 1)[1]).get("timeout")
