@@ -106,6 +106,7 @@ Maintainers who additionally have merge access to the repository.
 | Leilei Hu          | [@huleilei](https://github.com/huleilei)                   | Bytedance   |
 | Zhenchao Wang      | [@plotor](https://github.com/plotor)                       | Bytedance   |
 | Zhiping Wu         | [@stayrascal](https://github.com/stayrascal)               | Bytedance   |
+| Junling Du         | [@dujl](https://github.com/dujl)                           | Bytedance   |
 
 ### Project Management Committee (PMC)
 
