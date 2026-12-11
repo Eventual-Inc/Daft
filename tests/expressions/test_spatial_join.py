@@ -572,6 +572,138 @@ def test_distributed_pure_spatial_join_too_large_gives_clear_error():
             pts.join(polys, on=st_dwithin(polys["qg"], pts["pg"], 1.0)).collect()
 
 
+def _plan_text(df) -> str:
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        df.explain(True)
+    return buf.getvalue()
+
+
+def _cross_join_points_polys():
+    pts = daft.from_pydict(
+        {"pid": [1, 2, 3, 4], "x": [1.0, 9.0, 1.5, 50.0], "y": [1.0, 9.0, 1.5, 50.0]}
+    ).select("pid", st_point(daft.col("x"), daft.col("y")).alias("pg"))
+    polys = daft.from_pydict(
+        {
+            "qid": [10, 20],
+            "wkt": [
+                "POLYGON((0 0,2 0,2 2,0 2,0 0))",
+                "POLYGON((8 8,10 8,10 10,8 10,8 8))",
+            ],
+        }
+    ).select("qid", st_geomfromtext(daft.col("wkt")).alias("qg"))
+    return pts, polys
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_with_spatial_where_broadcasts():
+    """`how="cross"` followed by a spatial `.where()` is an inner join with no
+    keys under a spatial Filter. It must plan as the broadcast R-tree join, not
+    a CrossJoin that runs one task per pair of partitions (on pbldg-scale
+    inputs, 49 x 158 = 7,742 tasks that kept the scheduler busy for hours)."""
+    from daft.functions import st_contains
+
+    pts, polys = _cross_join_points_polys()
+    df = pts.join(polys, how="cross").where(st_contains(daft.col("qg"), daft.col("pg"))).select("pid", "qid")
+
+    plan = _plan_text(df)
+    assert "BroadcastSpatialJoin" in plan
+    assert "CrossJoin" not in plan
+    got = df.sort(["pid", "qid"]).to_pydict()
+    assert list(zip(got["pid"], got["qid"])) == [(1, 10), (2, 20), (3, 10)]
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_with_spatial_where_small_side_on_left():
+    """Same, with the polygons on the LEFT of the cross join and the probe
+    geometry as the predicate's first argument."""
+    from daft.functions import st_within
+
+    pts, polys = _cross_join_points_polys()
+    df = polys.join(pts, how="cross").where(st_within(daft.col("pg"), daft.col("qg"))).select("pid", "qid")
+
+    assert "BroadcastSpatialJoin" in _plan_text(df)
+    got = df.sort(["pid", "qid"]).to_pydict()
+    assert list(zip(got["pid"], got["qid"])) == [(1, 10), (2, 20), (3, 10)]
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_with_mixed_where_keeps_every_conjunct():
+    """A non-spatial conjunct in the same WHERE must still filter: the local
+    NLJ enforces the whole predicate, not only its spatial part. The conjunct
+    reads both sides, so it cannot be pushed below the join."""
+    from daft.functions import st_contains
+
+    pts, polys = _cross_join_points_polys()
+    df = (
+        pts.join(polys, how="cross")
+        .where(st_contains(daft.col("qg"), daft.col("pg")) & (daft.col("qid") != daft.col("pid") * 10))
+        .select("pid", "qid")
+    )
+
+    assert "BroadcastSpatialJoin" in _plan_text(df)
+    got = df.sort(["pid", "qid"]).to_pydict()
+    assert list(zip(got["pid"], got["qid"])) == [(3, 10)]
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_with_spatial_where_too_large_keeps_cross_join():
+    """When neither side fits under the broadcast threshold, the cross join is
+    kept (it is a valid plan, only slow), unlike the `on=` shape, which errors:
+    the same query must still return the same rows."""
+    from daft.functions import st_contains
+
+    pts, polys = _cross_join_points_polys()
+    with daft.execution_config_ctx(broadcast_join_size_bytes_threshold=1):
+        df = pts.join(polys, how="cross").where(st_contains(daft.col("qg"), daft.col("pg"))).select("pid", "qid")
+        plan = _plan_text(df)
+        got = df.sort(["pid", "qid"]).to_pydict()
+    assert "BroadcastSpatialJoin" not in plan
+    assert "CrossJoin" in plan
+    assert list(zip(got["pid"], got["qid"])) == [(1, 10), (2, 20), (3, 10)]
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_never_broadcasts_a_side_of_unknown_size(tmp_path):
+    """A side with no size estimate reports 0 bytes. The cross join it would
+    replace was memory-bounded, so the keyless WHERE path must not broadcast
+    it: here the polygons are over the 1-byte threshold and the glob side's
+    size is unknown, so the cross join is kept."""
+    from daft.functions import st_contains
+
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.txt").write_text(name)
+    files = daft.from_glob_path(str(tmp_path / "*.txt")).select(
+        daft.col("path"), st_point(daft.lit(1.0), daft.lit(1.0)).alias("pg")
+    )
+    _, polys = _cross_join_points_polys()
+    with daft.execution_config_ctx(broadcast_join_size_bytes_threshold=1):
+        df = files.join(polys, how="cross").where(st_contains(daft.col("qg"), daft.col("pg"))).select("path", "qid")
+        plan = _plan_text(df)
+        got = df.to_pydict()
+    assert "BroadcastSpatialJoin" not in plan
+    assert "CrossJoin" in plan
+    assert sorted(got["qid"]) == [10, 10]
+
+
 @pytest.mark.skipif(
     os.environ.get("DAFT_RUNNER") != "ray",
     reason="grid spatial join only exists in the distributed (Ray) pipeline",
@@ -826,3 +958,140 @@ def test_python_join_or_composed_spatial_predicate():
     # lid=1 intersects; lid=2 does not intersect but satisfies lid+8 == rid (2+8=10).
     assert result["lid"] == [1, 2]
     assert result["rid"] == [10, 10]
+
+
+def _fuzz_points_shapes():
+    """Points and shapes chosen to catch R-tree pruning mistakes: points exactly
+    on edges and corners, long diagonal slivers with huge bounding boxes, holes,
+    multipolygons, lines, an empty polygon and nulls on both sides."""
+    import random
+
+    rng = random.Random(7)
+    pids, pts = [], []
+    for i in range(600):
+        r = rng.random()
+        if r < 0.6:
+            pts.append(f"POINT({rng.uniform(-5, 105)} {rng.uniform(-5, 105)})")
+        elif r < 0.95:
+            pts.append(f"POINT({rng.randint(0, 100)} {rng.randint(0, 100)})")
+        else:
+            pts.append(None)
+        pids.append(i)
+
+    qids, shapes = [], []
+    for j in range(120):
+        k = rng.random()
+        x, y = rng.randint(0, 95), rng.randint(0, 95)
+        if k < 0.45:
+            w, h = rng.randint(1, 10), rng.randint(1, 10)
+            s = f"POLYGON(({x} {y},{x + w} {y},{x + w} {y + h},{x} {y + h},{x} {y}))"
+        elif k < 0.6:
+            s = f"POLYGON(({x} {y},{x + rng.randint(1, 8)} {y},{x} {y + rng.randint(1, 8)},{x} {y}))"
+        elif k < 0.7:
+            s = (
+                f"POLYGON(({x} {y},{x + 6} {y},{x + 6} {y + 6},{x} {y + 6},{x} {y}),"
+                f"({x + 2} {y + 2},{x + 4} {y + 2},{x + 4} {y + 4},{x + 2} {y + 4},{x + 2} {y + 2}))"
+            )
+        elif k < 0.8:
+            s = (
+                f"MULTIPOLYGON((({x} {y},{x + 2} {y},{x + 2} {y + 2},{x} {y + 2},{x} {y})),"
+                f"(({x + 5} {y + 5},{x + 7} {y + 5},{x + 7} {y + 7},{x + 5} {y + 7},{x + 5} {y + 5})))"
+            )
+        elif k < 0.88:
+            s = f"POLYGON((0 {y},100 {y + 0.5},100 {y + 1.5},0 {y + 1},0 {y}))"
+        elif k < 0.93:
+            s = f"LINESTRING({x} {y},{x + 5} {y + 5})"
+        elif k < 0.96:
+            s = "POLYGON EMPTY"
+        else:
+            s = None
+        qids.append(j)
+        shapes.append(s)
+
+    points = (
+        daft.from_pydict({"pid": pids, "pw": pts})
+        .into_partitions(7)
+        .select("pid", st_geomfromtext(daft.col("pw")).alias("pg"))
+    )
+    polys = (
+        daft.from_pydict({"qid": qids, "qw": shapes})
+        .into_partitions(3)
+        .select("qid", st_geomfromtext(daft.col("qw")).alias("qg"))
+    )
+    polys2 = (
+        daft.from_pydict({"rid": qids, "rw": shapes})
+        .into_partitions(4)
+        .select("rid", st_geomfromtext(daft.col("rw")).alias("rg"))
+    )
+    return points, polys, polys2
+
+
+def _fuzz_case(name):
+    from daft.functions import (
+        st_contains,
+        st_covered_by,
+        st_covers,
+        st_dwithin,
+        st_touches,
+        st_within,
+    )
+
+    points, polys, polys2 = _fuzz_points_shapes()
+    p, q, r = daft.col("pg"), daft.col("qg"), daft.col("rg")
+    pq = ["pid", "qid"]
+    return {
+        "contains": (points, polys, st_contains(q, p), pq),
+        "covers": (points, polys, st_covers(q, p), pq),
+        "intersects": (points, polys, st_intersects(p, q), pq),
+        "within_polys_left": (polys, points, st_within(p, q), pq),
+        "covered_by": (points, polys, st_covered_by(p, q), pq),
+        "touches": (points, polys, st_touches(q, p), pq),
+        "dwithin": (points, polys, st_dwithin(p, q, 1.5), pq),
+        "and_both_sides": (points, polys, st_covers(q, p) & (daft.col("qid") < daft.col("pid") % 120), pq),
+        "and_pushdown": (points, polys, st_covers(q, p) & (daft.col("pid") % 2 == 1), pq),
+        "or_non_spatial": (points, polys, st_covers(q, p) | (daft.col("qid") == daft.col("pid")), pq),
+        "poly_poly_intersects": (polys, polys2, st_intersects(q, r), ["qid", "rid"]),
+        "poly_poly_contains": (polys2, polys, st_contains(r, q), ["qid", "rid"]),
+    }[name]
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "contains",
+        "covers",
+        "intersects",
+        "within_polys_left",
+        "covered_by",
+        "touches",
+        "dwithin",
+        "and_both_sides",
+        "and_pushdown",
+        "or_non_spatial",
+        "poly_poly_intersects",
+        "poly_poly_contains",
+    ],
+)
+def test_distributed_cross_join_spatial_where_matches_cross_join(name):
+    """The broadcast R-tree plan must return exactly the rows of the plain
+    CrossJoin + Filter it replaces, over multi-partition inputs with edge
+    cases (boundary points, huge-bbox slivers, holes, empties, nulls)."""
+    left, right, pred, keys = _fuzz_case(name)
+
+    def run():
+        df = left.join(right, how="cross").where(pred).select(*keys)
+        d = df.to_pydict()
+        return _plan_text(df), sorted(zip(*(d[k] for k in keys)))
+
+    rtree_plan, rtree_rows = run()
+    with daft.execution_config_ctx(broadcast_join_size_bytes_threshold=1):
+        cross_plan, cross_rows = run()
+
+    assert "BroadcastSpatialJoin" in rtree_plan
+    assert "CrossJoin" in cross_plan
+    assert len(rtree_rows) > 0
+    assert rtree_rows == cross_rows

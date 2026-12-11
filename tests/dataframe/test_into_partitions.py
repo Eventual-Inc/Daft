@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+
 import pytest
 
 import daft
@@ -68,3 +70,21 @@ def test_into_partitions_some_no_split(make_df) -> None:
     df = df.into_partitions(4).collect()
 
     assert df.to_pydict() == data
+
+
+def test_distinct_ignores_unrelated_cached_partitions() -> None:
+    source = daft.from_pydict({"value": list(range(20))}).into_partitions(2).collect()
+    unrelated = daft.from_pydict({"other": list(range(80))}).into_partitions(8).collect()
+
+    query = source.select("value").distinct()
+    plan = io.StringIO()
+    query.explain(True, file=plan)
+    assert "InMemorySource" in plan.getvalue()
+    assert query.num_partitions() == 2
+    result = query.collect()
+
+    assert unrelated.num_partitions() == 8
+    assert sorted(result.to_pydict()["value"]) == list(range(20))
+    dedup_nodes = [node for node in result.metrics.to_pylist() if node["name"] == "Dedup"]
+    final_dedup_stats = dict(dedup_nodes[-1]["stats"])
+    assert final_dedup_stats["task.count"]["value"] == 2

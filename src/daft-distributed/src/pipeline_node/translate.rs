@@ -494,66 +494,29 @@ impl LogicalPlanToPipelineNodeTranslator {
         Ok(Some(self.translate_subtree(&enriched)?))
     }
 
-    /// Build a `BroadcastSpatialJoinNode` for a PURE spatial join — an inner
-    /// join whose ON predicate is spatial with NO equality conjuncts, so there
-    /// is no key to hash-partition by. The smaller side (by approx stats) is
-    /// broadcast to every task and becomes the local NLJ's build side; every
-    /// task therefore sees the complete build side and no matches can be lost
-    /// across partitions.
+    /// Plan a spatial join with no usable equality partition key by
+    /// broadcasting one side: the broadcast side becomes the local
+    /// NestedLoopJoin's R-tree build side, so every task sees all of it and no
+    /// match is lost across partitions.
     ///
-    /// Errors when neither side fits under
-    /// `broadcast_join_size_bytes_threshold` — a pure spatial join with two
-    /// large sides needs either a partition key (e.g. a geohash cell) or
-    /// bucketed execution, and silently falling back to a cross-join would
-    /// OOM at exactly the scales where it matters.
+    /// Errors when neither side fits under `broadcast_join_size_bytes_threshold`:
+    /// a pure spatial `on=` join with two large sides needs a partition key
+    /// (e.g. a geohash cell) or bucketed execution, and silently falling back to
+    /// a cross join would run out of memory at exactly the scales where it
+    /// matters.
     fn build_broadcast_spatial_join_node(
         &mut self,
         join: &ops::Join,
         combined_predicate: daft_dsl::ExprRef,
     ) -> DaftResult<DistributedPipelineNode> {
-        let left_node = self.translate_subtree(&join.left)?;
-        let right_node = self.translate_subtree(&join.right)?;
-
-        let join_schema = join.output_schema.clone();
-        let spatial_filter = rebind_predicate(combined_predicate, &join_schema)?;
-
-        // Broadcast-side selection: PREFER the spatial function's arg0 side
-        // (the container geometry — e.g. polygons in st_contains(poly, pt)):
-        // it is the natural R-tree build side and typically the one carrying
-        // precomputed `rtree_*` bbox columns. Fall back to the other side
-        // when the preferred one doesn't fit under the threshold, and error
-        // when neither does.
-        let left_bytes = join.left.materialized_stats().approx_stats.size_bytes;
-        let right_bytes = join.right.materialized_stats().approx_stats.size_bytes;
-        let threshold = self
-            .plan_config
-            .config
-            .broadcast_join_size_bytes_threshold;
-
-        let left_schema_len = join.left.schema().len();
-        let preferred = (|| {
-            // Bound indices in `spatial_filter` are positions in [left | right].
-            if let Some(idx) = daft_dsl::join::spatial_join_arg0_bound_index(spatial_filter.inner()) {
-                if idx < left_schema_len {
-                    JoinSide::Left
-                } else {
-                    JoinSide::Right
-                }
-            } else if left_bytes <= right_bytes {
-                JoinSide::Left
-            } else {
-                JoinSide::Right
-            }
-        })();
-        let (preferred_bytes, other_bytes, other) = match preferred {
-            JoinSide::Left => (left_bytes, right_bytes, JoinSide::Right),
-            JoinSide::Right => (right_bytes, left_bytes, JoinSide::Left),
-        };
-        let build_side = if preferred_bytes <= threshold {
-            preferred
-        } else if other_bytes <= threshold {
-            other
-        } else {
+        let spatial_filter = rebind_predicate(combined_predicate, &join.output_schema)?;
+        let Some(build_side) = self.broadcast_spatial_build_side(join, &spatial_filter, false) else {
+            let left_bytes = join.left.materialized_stats().approx_stats.size_bytes;
+            let right_bytes = join.right.materialized_stats().approx_stats.size_bytes;
+            let threshold = self
+                .plan_config
+                .config
+                .broadcast_join_size_bytes_threshold;
             return Err(common_error::DaftError::not_implemented(format!(
                 "A spatial join without a usable equality partition key on the distributed runner \
                  requires one side small enough to broadcast: left ~{left_bytes} bytes, right \
@@ -564,6 +527,84 @@ impl LogicalPlanToPipelineNodeTranslator {
                  larger side and join per bucket."
             )));
         };
+        self.make_broadcast_spatial_join_node(join, spatial_filter, build_side)
+    }
+
+    /// The broadcast spatial join for a keyless inner join under a spatial
+    /// WHERE (`how="cross"` then `.where(st_...)`), or `None` when neither side
+    /// is known to fit under the threshold; the caller then keeps its cross
+    /// join. Unlike the `on=` shape, that cross join is a valid plan (only
+    /// slow), so this never errors, and a side of unknown size (estimated as 0
+    /// bytes) is never broadcast: the cross join it replaces was
+    /// memory-bounded. The side is chosen before anything is translated, so
+    /// `None` leaves the translator untouched.
+    fn try_build_broadcast_spatial_join_node(
+        &mut self,
+        join: &ops::Join,
+        combined_predicate: daft_dsl::ExprRef,
+    ) -> DaftResult<Option<DistributedPipelineNode>> {
+        let spatial_filter = rebind_predicate(combined_predicate, &join.output_schema)?;
+        match self.broadcast_spatial_build_side(join, &spatial_filter, true) {
+            Some(build_side) => self
+                .make_broadcast_spatial_join_node(join, spatial_filter, build_side)
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The side to broadcast for a spatial join, if one fits under
+    /// `broadcast_join_size_bytes_threshold`. Prefers the spatial function's
+    /// arg0 side (the container geometry, e.g. polygons in
+    /// st_contains(poly, pt)): it is the natural R-tree build side and the one
+    /// that typically carries precomputed `rtree_*` bbox columns. Falls back to
+    /// the other side when the preferred one doesn't fit. With
+    /// `require_known_size`, a side estimated at 0 bytes (unknown, or empty)
+    /// does not count as fitting.
+    fn broadcast_spatial_build_side(
+        &self,
+        join: &ops::Join,
+        spatial_filter: &BoundExpr,
+        require_known_size: bool,
+    ) -> Option<JoinSide> {
+        let left_bytes = join.left.materialized_stats().approx_stats.size_bytes;
+        let right_bytes = join.right.materialized_stats().approx_stats.size_bytes;
+        let threshold = self
+            .plan_config
+            .config
+            .broadcast_join_size_bytes_threshold;
+        let fits = |bytes: usize| bytes <= threshold && (!require_known_size || bytes > 0);
+
+        let left_schema_len = join.left.schema().len();
+        // Bound indices in `spatial_filter` are positions in [left | right].
+        let preferred = match daft_dsl::join::spatial_join_arg0_bound_index(spatial_filter.inner()) {
+            Some(idx) if idx < left_schema_len => JoinSide::Left,
+            Some(_) => JoinSide::Right,
+            None if left_bytes <= right_bytes => JoinSide::Left,
+            None => JoinSide::Right,
+        };
+        let (preferred_bytes, other_bytes, other) = match preferred {
+            JoinSide::Left => (left_bytes, right_bytes, JoinSide::Right),
+            JoinSide::Right => (right_bytes, left_bytes, JoinSide::Left),
+        };
+        if fits(preferred_bytes) {
+            Some(preferred)
+        } else if fits(other_bytes) {
+            Some(other)
+        } else {
+            None
+        }
+    }
+
+    /// Translate both sides and build the `BroadcastSpatialJoinNode`
+    /// broadcasting `build_side`.
+    fn make_broadcast_spatial_join_node(
+        &mut self,
+        join: &ops::Join,
+        spatial_filter: BoundExpr,
+        build_side: JoinSide,
+    ) -> DaftResult<DistributedPipelineNode> {
+        let left_node = self.translate_subtree(&join.left)?;
+        let right_node = self.translate_subtree(&join.right)?;
         let (broadcaster, receiver) = match build_side {
             JoinSide::Left => (left_node, right_node),
             JoinSide::Right => (right_node, left_node),
@@ -578,7 +619,7 @@ impl LogicalPlanToPipelineNodeTranslator {
                 build_side,
                 broadcaster,
                 receiver,
-                join_schema,
+                join.output_schema.clone(),
                 &self.meter,
             )),
             &self.meter,
@@ -662,11 +703,15 @@ impl TreeNodeVisitor for LogicalPlanToPipelineNodeTranslator {
                     let (remaining, left_eq_keys, right_eq_keys, _null_equals_nulls) =
                         join.on.split_eq_preds();
 
-                    // Only rewrite when the join has equi-keys and no remaining
-                    // non-equi predicates (those would need separate handling).
+                    // Only rewrite when the join has no remaining non-equi
+                    // predicates (those would need separate handling). With
+                    // equi-keys it becomes the hash-partitioned spatial join;
+                    // without (`how="cross"` is an inner join with no keys) the
+                    // broadcast spatial join, when a side fits under the
+                    // broadcast threshold.
                     let merges_columns = join.output_schema.len()
                         != join.left.schema().len() + join.right.schema().len();
-                    if remaining.is_empty() && !left_eq_keys.is_empty() && !merges_columns {
+                    if remaining.is_empty() && !merges_columns {
                         // The local NLJ filter is the only place join semantics are
                         // enforced: hash-partitioning co-locates equal keys but does
                         // NOT prevent different keys from sharing a partition. Carry
@@ -678,12 +723,26 @@ impl TreeNodeVisitor for LogicalPlanToPipelineNodeTranslator {
                                 combined_predicate.and(strip_join_side_cols(on_expr.clone())?);
                         }
 
-                        if let Some(spatial_node) = self.build_spatial_hash_join_node(
-                            join,
-                            combined_predicate,
-                            &left_eq_keys,
-                            &right_eq_keys,
-                        )? {
+                        let spatial_node = if left_eq_keys.is_empty() {
+                            // Keyless: before this, a cross join plus a spatial
+                            // WHERE ran as a CrossJoinNode (one task per pair
+                            // of partitions, e.g. 49 x 158 = 7,742) with the
+                            // predicate evaluated on every pair. When no side
+                            // is known to fit the broadcast threshold the cross
+                            // join is kept: it is a valid plan, only slow. (The
+                            // grid rewrite the `on=` shape falls back to reads
+                            // its predicate from `join.on`; this predicate is
+                            // the Filter's, so it isn't tried here.)
+                            self.try_build_broadcast_spatial_join_node(join, combined_predicate)?
+                        } else {
+                            self.build_spatial_hash_join_node(
+                                join,
+                                combined_predicate,
+                                &left_eq_keys,
+                                &right_eq_keys,
+                            )?
+                        };
+                        if let Some(spatial_node) = spatial_node {
                             // If there is an intermediate Project between the Filter
                             // and the Join (inserted by the optimizer to deduplicate
                             // join-key columns), wrap the SHJ with a ProjectNode so

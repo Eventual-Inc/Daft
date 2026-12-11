@@ -229,6 +229,8 @@ def st_distance(geom_a: Expression, geom_b: Expression, use_spheroid: bool = Fal
         geodesic meters when use_spheroid=True. Point/Point is exact; for other pairs
         the closest points are found in a local equirectangular frame and measured
         geodesically, which is accurate for features up to a few hundred km apart.
+        Line and polygon edges are straight in lon/lat, not great-circle arcs as in
+        PostGIS ``geography``, so long diagonal edges can differ from PostGIS.
         Null when either geometry is empty.
     """
     if use_spheroid:
