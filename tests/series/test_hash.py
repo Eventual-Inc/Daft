@@ -577,3 +577,34 @@ def test_murmur3_32_hash_decimal_full_scaled():
     arr = Series.from_pylist([decimal.Decimal(".00001420"), None])
     hashes = arr.murmur3_32()
     assert hashes.to_pylist() == [-500754589, None]
+
+
+@pytest.mark.parametrize(
+    "pylist, dtype",
+    [
+        ([None, None, None], DataType.int64()),
+        ([None, None, None], DataType.string()),
+        ([None, None, None], DataType.binary()),
+        ([None, None, None], DataType.bool()),
+        ([1, None, None], DataType.int64()),
+        (["a", None, None], DataType.string()),
+    ],
+)
+def test_hash_null_with_seed_depends_on_seed(pylist, dtype):
+    # A row hash chains each column's hash into the next as its seed. A null that ignored its seed gave every row
+    # with a null in a later key column the same row hash, whatever its earlier columns held: a join then put all of
+    # them in one hash chain and one partition.
+    arr = Series.from_pylist(pylist).cast(dtype)
+    seed = Series.from_pylist([11, 22, 33]).cast(DataType.uint64())
+
+    hashed = arr.hash(seed).to_pylist()
+
+    for i in (1, 2):
+        assert hashed[i] == xxhash.xxh3_64_intdigest(b"", [11, 22, 33][i])
+    assert hashed[1] != hashed[2]
+
+
+def test_hash_null_without_seed_is_unchanged():
+    arr = Series.from_pylist([None, None]).cast(DataType.int64())
+
+    assert arr.hash().to_pylist() == [xxhash.xxh3_64_intdigest(b"")] * 2

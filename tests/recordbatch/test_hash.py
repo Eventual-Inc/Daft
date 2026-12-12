@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import xxhash
+
 import daft
 from daft import col
 from daft.functions import hash as hash_fn
@@ -29,7 +31,7 @@ def test_table_expr_hash_with_seed():
     )
     expected = {
         "utf8": [15221504070560512414, 2671805001252040144],
-        "int": [16405722695416140795, 3244421341483603138],
+        "int": [16405722695416140795, xxhash.xxh3_64_intdigest(b"", 42)],
     }
     result = df.select(col("utf8").hash(seed=42), col("int").hash(seed=42))
     assert result.to_pydict() == expected
@@ -693,3 +695,22 @@ def test_table_expr_timestamp_with_timezone_hash_different_algorithms():
     # Different algorithms should generally produce different results
     assert xx != mm
     assert xx != sh
+
+
+def test_row_hash_with_null_in_later_column_keeps_earlier_columns():
+    df = daft.from_pydict({"id": ["a", "b", "c", "d"], "k": [None, None, 5, 5]})
+
+    result = df.select(hash_fn(col("id"), col("k")).alias("row_hash")).to_pydict()["row_hash"]
+
+    assert len(set(result)) == 4
+
+
+def test_join_with_null_in_later_key_matches_non_null_rows_only():
+    # `where(a == b)` after a join on `id` becomes a second join key; its null rows can never match.
+    n = 2_000
+    left = daft.from_pydict({"id": list(range(n)), "k": [None if i % 3 == 0 else i % 7 for i in range(n)]})
+    right = daft.from_pydict({"id": list(range(n)), "longest": [None if i % 2 == 0 else i % 7 for i in range(n)]})
+
+    got = left.join(right, on="id").where(col("k") == col("longest")).sort("id").to_pydict()["id"]
+
+    assert got == [i for i in range(n) if i % 3 != 0 and i % 2 != 0]

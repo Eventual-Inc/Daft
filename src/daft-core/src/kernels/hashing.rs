@@ -65,8 +65,6 @@ fn finish_buffer(buffer: MutableBuffer) -> PrimitiveArray<UInt64Type> {
 }
 
 trait HashImpl {
-    const SEEDED_NULL_USES_DEFAULT: bool;
-
     fn hash_seeded(bytes: &[u8], seed: u64) -> u64;
     fn hash_default(bytes: &[u8]) -> u64;
 
@@ -74,12 +72,12 @@ trait HashImpl {
         Self::hash_default(b"")
     }
 
+    /// The hash of a null under `seed`. It must depend on the seed: a multi-column row hash chains each column's
+    /// hash into the next as its seed, so a null that ignored the seed would give every row with a null in a later
+    /// key column the same row hash whatever its earlier columns hold. A join or shuffle then puts all of those rows
+    /// in one hash chain and one partition (quadratic probes; one straggler task).
     fn scalar_null_hash(seed: u64) -> u64 {
-        if Self::SEEDED_NULL_USES_DEFAULT {
-            Self::default_null_hash()
-        } else {
-            Self::hash_seeded(b"", seed)
-        }
+        Self::hash_seeded(b"", seed)
     }
 }
 
@@ -170,8 +168,6 @@ fn hash_bytes_xxh3_64_default(bytes: &[u8]) -> u64 {
 }
 
 impl HashImpl for MurmurHashImpl {
-    const SEEDED_NULL_USES_DEFAULT: bool = false;
-
     fn hash_seeded(bytes: &[u8], seed: u64) -> u64 {
         hash_bytes_murmur_seeded(bytes, seed)
     }
@@ -182,8 +178,6 @@ impl HashImpl for MurmurHashImpl {
 }
 
 impl HashImpl for Sha1HashImpl {
-    const SEEDED_NULL_USES_DEFAULT: bool = false;
-
     fn hash_seeded(bytes: &[u8], seed: u64) -> u64 {
         hash_bytes_sha1_seeded(bytes, seed)
     }
@@ -194,8 +188,6 @@ impl HashImpl for Sha1HashImpl {
 }
 
 impl HashImpl for Xxh32HashImpl {
-    const SEEDED_NULL_USES_DEFAULT: bool = true;
-
     fn hash_seeded(bytes: &[u8], seed: u64) -> u64 {
         hash_bytes_xxh32_seeded(bytes, seed)
     }
@@ -206,8 +198,6 @@ impl HashImpl for Xxh32HashImpl {
 }
 
 impl HashImpl for Xxh64HashImpl {
-    const SEEDED_NULL_USES_DEFAULT: bool = true;
-
     fn hash_seeded(bytes: &[u8], seed: u64) -> u64 {
         hash_bytes_xxh64_seeded(bytes, seed)
     }
@@ -218,8 +208,6 @@ impl HashImpl for Xxh64HashImpl {
 }
 
 impl HashImpl for Xxh3_64HashImpl {
-    const SEEDED_NULL_USES_DEFAULT: bool = true;
-
     fn hash_seeded(bytes: &[u8], seed: u64) -> u64 {
         hash_bytes_xxh3_64_seeded(bytes, seed)
     }
@@ -795,6 +783,25 @@ mod tests {
         // Verify deterministic: same input produces same output
         let result2 = hash_primitive(&array, None, HashFunctionKind::XxHash3_64);
         assert_eq!(result.values(), result2.values());
+    }
+
+    #[test]
+    fn test_hash_seeded_null_depends_on_seed_for_every_hash_function() {
+        // A row hash chains each column's hash into the next as its seed; a null that ignored the seed gave all rows
+        // with a null in a later key column one hash, whatever their earlier columns held.
+        let array = PrimitiveArray::<Int32Type>::from(vec![None, None, Some(7), Some(7)]);
+        let seed = PrimitiveArray::<UInt64Type>::from(vec![1_u64, 2, 1, 2]);
+        for function in [
+            HashFunctionKind::XxHash3_64,
+            HashFunctionKind::XxHash64,
+            HashFunctionKind::XxHash32,
+            HashFunctionKind::MurmurHash3,
+            HashFunctionKind::Sha1,
+        ] {
+            let result = hash_primitive(&array, Some(&seed), function);
+            assert_ne!(result.value(0), result.value(1), "{function:?}");
+            assert_ne!(result.value(2), result.value(3), "{function:?}");
+        }
     }
 
     #[test]

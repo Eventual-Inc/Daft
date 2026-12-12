@@ -1,6 +1,6 @@
 # Multi-column `distinct()` / `groupby()` / joins hang when a key column is NULL — NULLs in primitive columns hash without the seed
 
-**Status:** Root-caused; reproduced locally. A fix is proposed below and has **not** been built or tested.
+**Status:** Root-caused; reproduced locally. Fixed on branch `fix/seeded-null-hash-uses-seed` (see "Fix" below); the cluster image must be rebuilt from it.
 **Severity:** High — a query silently runs for hours (or effectively forever) on large inputs, with no error
 **Scope:** The kernel code comes from upstream Daft and is present in this fork; the flag involved first appears in upstream commit
 `2427a22d1` (perf: reduce binary size by de-monomorphizing sort and dispatch paths, #6541). Whether it behaved this way before that
@@ -123,26 +123,21 @@ out = keyed.distinct().select("id", *[when(col(c) == SENTINEL, lit(None).cast(Da
 Dropping constant-NULL columns from the key and re-adding them afterwards also works. For approximate use, a string-typed surrogate key
 (for example an md5 of the columns) avoids the problem entirely.
 
-## Proposed fix (not built, not tested)
+## Fix
 
-1. In `hashing.rs`, set `SEEDED_NULL_USES_DEFAULT = false` for `Xxh32HashImpl`, `Xxh64HashImpl` and `Xxh3_64HashImpl`, so a NULL hashes
-   as `hash_seeded(b"", seed)` — what murmur and sha1 already do, and what the string path already does.
-2. **Find out why it was `true`.** The reason is not known. One possibility is wanting `hash(NULL)` to be one stable value for any seed.
-   Check the upstream history and issue tracker before changing it.
-3. **Impact to assess.** Hash values change for key chains that contain a NULL, so shuffle partition assignment changes for those rows.
-   Anything that stores or compares hash values across versions (user columns built with `Expression.hash(seed=...)`, persisted
-   hashes) would see different values for NULL-containing rows. Search the repo and downstream code for seeded `.hash(` and `hash_with(`.
-4. **Tests to add.**
-   - Rust, in `hashing.rs`: for each primitive dtype, `hash(NULL, seed=a) != hash(NULL, seed=b)` when `a != b`, with a null mask in the
-     middle of a column.
-   - Python: the reproduction above, with a time bound of a few seconds.
-   - A multi-column `groupby` and a multi-column hash join with trailing NULL columns.
-   - Then the full test suite, since partition assignment changes.
-5. **Roll out.** The change needs a Rust rebuild (`make build`) and a new image. Run the reproduction on the cluster before relying on it.
+`SEEDED_NULL_USES_DEFAULT` is removed: a NULL under a seed always hashes as `hash_seeded(b"", seed)` for every hash function, which is
+what murmur, sha1, the string and binary kernels and the null-type kernel already did. Unseeded hashing is unchanged.
 
-## How to find it in a running job
-
-- The signature in a Ray job log is a progress bar stuck one task short (here `ShuffleRead->Dedup`, 2105/2106) while the cluster looks idle.
-- Confirm with the process's CPU time rather than Ray's CPU counter: `ps -o time,pcpu -p <worker pid>` on the node hosting the
-  `RUNNING` task from `ray list tasks`, or the pod's CPU in `kubectl top`.
-- Confirm the cause by checking the key for NULLs in primitive columns, then by running the hash check above on those columns.
+- **Why it was `true`:** history shows a micro-optimisation, not a rule. The constant null hash goes back to "Hash GroupBys (#822)"
+  (`ea1179305`, "use static xxh3 hashes for nulls"), where the seeded branch also returned the constant; `2427a22d1` (#6541) only kept it
+  behind the flag. Nothing found depends on it on purpose.
+- **Impact:** hash values change for rows with a NULL in a seeded (non-first) primitive, boolean, decimal or timezone-timestamp column,
+  under xxhash3, xxhash64 and xxhash32, so shuffle partition assignment changes for those rows. Every component hashes through the same
+  kernel, so one job stays consistent; workers of different Daft versions in one cluster would disagree. Anything that stores
+  `Expression.hash(seed=...)` or multi-column `hash(...)` values for NULL-containing rows sees different values. Iceberg buckets use
+  `murmur3_32` and are unaffected.
+- **Not fixed here:** seeded `hash_list` (`src/daft-core/src/array/ops/hash.rs`) reads the seed with `seed_arr.get(i)`, which honours the
+  seed's null mask, and falls back to an unseeded hash when it is null. A null list or struct key followed by a list key can therefore
+  still drop the earlier columns of the chain. Needs list or struct join keys; follow-up.
+- **Tests:** `tests/series/test_hash.py` (seeded nulls depend on the seed; unseeded null unchanged) and `tests/recordbatch/test_hash.py`
+  (row hash keeps the earlier columns; a join with a nullable later key). `test_table_expr_hash_with_seed` no longer pins the old null value.
