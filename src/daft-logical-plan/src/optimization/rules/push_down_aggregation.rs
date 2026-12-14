@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use common_error::{DaftError, DaftResult};
 use common_treenode::{Transformed, TreeNode};
+use daft_algebra::boolean::split_conjunction;
 use daft_core::{count_mode::CountMode, prelude::Schema};
 use daft_dsl::{AggExpr, Expr, ExprRef};
 
@@ -47,25 +48,29 @@ impl OptimizerRule for PushDownAggregation {
                                 SourceInfo::Physical(external_info) => {
                                     let scan_op = external_info.scan_state.get_scan_op().0.clone();
 
-                                    // Enhanced check: support filter+count pushdown
-                                    let is_remaining_filters = if let Some(supports_pushdown) =
-                                        scan_op.as_pushdown_filter()
-                                        && self.strict_pushdown
+                                    let pushdowns = &external_info.pushdowns;
+                                    if !scan_op.supports_count_pushdown()
+                                        || !is_count_mode_supported(count_mode)
+                                        || pushdowns.limit.is_some()
                                     {
-                                        let (_pushed_filters, post_filters) = supports_pushdown
-                                            .push_filters(
-                                                external_info.pushdowns.filters.as_slice(),
-                                            );
-                                        post_filters.is_empty()
-                                    } else {
-                                        external_info.pushdowns.filters.is_none()
+                                        return Ok(Transformed::no(node.clone()));
+                                    }
+                                    // When the filter rule has already negotiated the source
+                                    // filters, use its result without mutating the connector.
+                                    let all_filters_pushed = match &pushdowns.filters {
+                                        None => true,
+                                        Some(_) if !self.strict_pushdown => false,
+                                        Some(_) if pushdowns.pushed_filters.is_some() => true,
+                                        Some(predicate) => {
+                                            scan_op.as_pushdown_filter().is_some_and(|connector| {
+                                                let predicates = split_conjunction(predicate);
+                                                let (_, residual) =
+                                                    connector.push_filters(&predicates);
+                                                residual.is_empty()
+                                            })
+                                        }
                                     };
-                                    let can_pushdown = scan_op.supports_count_pushdown()
-                                        && is_count_mode_supported(count_mode)
-                                        && is_remaining_filters
-                                        && external_info.pushdowns.limit.is_none();
-
-                                    if can_pushdown {
+                                    if all_filters_pushed {
                                         // Create new pushdown info with count aggregation
                                         let new_pushdowns = external_info
                                             .pushdowns
@@ -325,6 +330,34 @@ mod tests {
 
         assert_optimized_plan_eq(plan, expected)?;
         Ok(())
+    }
+
+    #[test]
+    fn agg_count_all_reuses_negotiated_strict_filter() -> DaftResult<()> {
+        let scan_op =
+            dummy_scan_operator_for_aggregation(vec![Field::new("a", DataType::UInt64)], true);
+
+        // The dummy connector rejects IsIn on a fresh negotiation. Simulate a
+        // source that has already accepted this predicate during filter pushdown.
+        let accepted = resolved_col("a").is_in(vec![lit(2)]);
+        let pushdowns = Pushdowns::default()
+            .with_filters(Some(accepted.clone()))
+            .with_pushed_filters(Some(vec![accepted]));
+        let plan = dummy_scan_node_with_pushdowns(scan_op.clone(), pushdowns.clone())
+            .aggregate(vec![unresolved_col("a").count(CountMode::All)], vec![])?
+            .build();
+
+        let expected = dummy_scan_node_with_pushdowns(
+            scan_op,
+            pushdowns.with_aggregation(Some(Arc::new(Expr::Agg(AggExpr::Count(
+                resolved_col("a"),
+                CountMode::All,
+            ))))),
+        )
+        .aggregate(vec![unresolved_col("a").sum()], vec![])?
+        .build();
+
+        assert_optimized_plan_eq(plan, expected)
     }
 
     #[test]

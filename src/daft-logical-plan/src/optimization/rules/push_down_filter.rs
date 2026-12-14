@@ -105,12 +105,23 @@ impl PushDownFilter {
                         if matches!(external_info.scan_state, ScanState::Tasks(_)) {
                             return Ok(Transformed::no(plan));
                         }
+                        let scan_op = external_info.scan_state.get_scan_op().0.clone();
+                        let supports_pushdown = scan_op
+                            .as_pushdown_filter()
+                            .filter(|_| self.strict_pushdown);
                         let predicate = &filter.predicate;
                         let new_predicate = external_info
                             .pushdowns
                             .filters
                             .as_ref()
-                            .map(|f| predicate.clone().and(f.clone()))
+                            .map(|f| {
+                                if supports_pushdown.is_some() {
+                                    // Keep the same offer order when retrying the residual filter.
+                                    f.clone().and(predicate.clone())
+                                } else {
+                                    predicate.clone().and(f.clone())
+                                }
+                            })
                             .unwrap_or_else(|| predicate.clone());
                         // We split the predicate into three groups:
                         // 1. All partition-only filters, which can be applied directly to partition values and can be
@@ -158,15 +169,28 @@ impl PushDownFilter {
                         };
 
                         let data_filter = combine_conjunction(data_only_filter.clone());
-                        let partition_filter = combine_conjunction(partition_only_filter);
-                        assert!(data_filter.is_some() || partition_filter.is_some());
+                        let partition_filter = if supports_pushdown.is_some() {
+                            let mut seen = external_info
+                                .pushdowns
+                                .partition_filters
+                                .iter()
+                                .flat_map(split_conjunction)
+                                .collect::<HashSet<_>>();
+                            combine_conjunction(
+                                partition_only_filter
+                                    .into_iter()
+                                    .filter(|expr| seen.insert(expr.clone())),
+                            )
+                        } else {
+                            combine_conjunction(partition_only_filter)
+                        };
 
-                        let new_pushdowns = if let Some(data_filter) = data_filter {
+                        let mut new_pushdowns = if let Some(data_filter) = data_filter {
                             external_info.pushdowns.with_filters(Some(data_filter))
                         } else {
                             external_info.pushdowns.clone()
                         };
-                        let new_pushdowns = if let Some(partition_filter) = partition_filter {
+                        if let Some(partition_filter) = partition_filter {
                             // Merge new partition filters with any existing ones via AND,
                             // rather than overwriting. Partition filters are monotonic under
                             // AND — adding predicates only makes pruning stricter, never
@@ -179,46 +203,31 @@ impl PushDownFilter {
                                 } else {
                                     partition_filter
                                 };
-                            new_pushdowns.with_partition_filters(Some(merged_partition_filter))
-                        } else {
-                            new_pushdowns
-                        };
+                            new_pushdowns =
+                                new_pushdowns.with_partition_filters(Some(merged_partition_filter));
+                        }
 
-                        let scan_op = external_info.scan_state.get_scan_op().0.clone();
-                        let remaining_filters = if let Some(supports_pushdown) =
-                            scan_op.as_pushdown_filter()
-                            && self.strict_pushdown
-                        {
-                            let filters_to_push = new_pushdowns.filters.as_slice();
-
+                        let remaining_filters = if let Some(supports_pushdown) = supports_pushdown {
                             let (pushed_filters, post_filters) =
-                                supports_pushdown.push_filters(filters_to_push);
-                            let _ = new_pushdowns.with_pushed_filters(Some(pushed_filters.clone()));
-                            if !post_filters.is_empty()
-                                && post_filters.len() == filters_to_push.len()
-                            {
-                                return Ok(Transformed::no(plan));
-                            }
-
+                                supports_pushdown.push_filters(&data_only_filter);
                             let mut seen = HashSet::new();
-                            let pushed_filters_set = if pushed_filters.len() == 1 {
-                                split_conjunction(&pushed_filters[0])
-                                    .into_iter()
-                                    .collect::<HashSet<_>>()
-                            } else {
-                                pushed_filters
-                                    .iter()
-                                    .flat_map(split_conjunction)
-                                    .collect::<HashSet<_>>()
-                            };
-                            post_filters
+                            let pushed_filters_set = pushed_filters
+                                .iter()
+                                .flat_map(split_conjunction)
+                                .collect::<HashSet<_>>();
+                            let accepted = data_only_filter
+                                .iter()
+                                .filter(|expr| pushed_filters_set.contains(*expr))
+                                .cloned();
+                            new_pushdowns = new_pushdowns
+                                .with_filters(combine_conjunction(accepted))
+                                .with_pushed_filters(
+                                    (!pushed_filters.is_empty()).then_some(pushed_filters),
+                                );
+                            data_only_filter
                                 .into_iter()
-                                .chain(
-                                    data_only_filter
-                                        .iter()
-                                        .filter(|f| !pushed_filters_set.contains(*f))
-                                        .cloned(),
-                                )
+                                .filter(|expr| !pushed_filters_set.contains(expr))
+                                .chain(post_filters)
                                 .filter(|e| seen.insert(e.clone()))
                                 .collect::<Vec<_>>()
                         } else {
@@ -235,19 +244,22 @@ impl PushDownFilter {
                                 .collect::<Vec<_>>()
                         };
 
+                        let remaining_predicate = combine_conjunction(needing_filter_op);
+                        if new_pushdowns == external_info.pushdowns
+                            && remaining_predicate.as_ref() == Some(predicate)
+                        {
+                            return Ok(Transformed::no(plan));
+                        }
                         let new_external_info = external_info.with_pushdowns(new_pushdowns);
                         let new_source: LogicalPlan = source
                             .clone()
                             .with_source_info(SourceInfo::Physical(new_external_info).into())
                             .into();
-                        if !needing_filter_op.is_empty() {
+                        if let Some(remaining_predicate) = remaining_predicate {
                             // We need to apply any filter predicates that reference both partition and data columns after the scan.
                             // TODO(Clark): Support pushing predicates referencing both partition and data columns into the scan.
-                            let filter_op: LogicalPlan = Filter::try_new(
-                                new_source.into(),
-                                combine_conjunction(needing_filter_op).unwrap(),
-                            )?
-                            .into();
+                            let filter_op: LogicalPlan =
+                                Filter::try_new(new_source.into(), remaining_predicate)?.into();
                             return Ok(Transformed::yes(filter_op.into()));
                         } else {
                             return Ok(Transformed::yes(new_source.into()));
@@ -502,7 +514,7 @@ mod tests {
         LogicalPlan,
         optimization::{
             optimizer::{RuleBatch, RuleExecutionStrategy},
-            rules::PushDownFilter,
+            rules::{OptimizerRule, PushDownFilter},
             test::assert_optimized_plan_with_rules_eq,
         },
         test::{dummy_scan_node, dummy_scan_node_with_pushdowns, dummy_scan_operator},
@@ -1208,6 +1220,32 @@ mod tests {
     #[test]
     fn filter_pushdown_strict_mode_false() -> DaftResult<()> {
         filter_pushdown_strict_mode_scenario(false)
+    }
+
+    #[test]
+    fn strict_pushdown_keeps_an_unsupported_disjunction_as_a_residual() -> DaftResult<()> {
+        let scan_op = dummy_scan_operator(vec![Field::new("value", DataType::Int64)]);
+        let accepted = resolved_col("value").gt(lit(0));
+        let residual = resolved_col("value")
+            .is_in(vec![lit(2), lit(3)])
+            .or(resolved_col("value").eq(lit(5)));
+        let predicate = accepted.clone().and(residual.clone());
+        let plan = dummy_scan_node(scan_op.clone()).filter(predicate)?.build();
+        let expected = dummy_scan_node_with_pushdowns(
+            scan_op,
+            Pushdowns::default()
+                .with_filters(Some(accepted.clone()))
+                .with_pushed_filters(Some(vec![accepted])),
+        )
+        .filter(residual)?
+        .build();
+
+        assert_optimized_plan_eq(plan, expected.clone(), true)?;
+
+        let repeated = PushDownFilter::new(true).try_optimize(expected.clone())?;
+        assert!(!repeated.transformed);
+        assert_eq!(repeated.data, expected);
+        Ok(())
     }
 
     /// Tests that Filter on a column that exists in both left and right input schemas
