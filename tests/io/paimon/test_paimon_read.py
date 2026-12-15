@@ -14,6 +14,7 @@ import pytest
 pypaimon = pytest.importorskip("pypaimon")
 
 import daft
+from daft.io.paimon.paimon_scan import PaimonDataSource
 from tests.io.paimon.conftest import _write_to_paimon
 
 # ---------------------------------------------------------------------------
@@ -385,8 +386,6 @@ class TestFilterPushdown:
 
     def test_filter_pushdown_skips_files(self, filter_table, monkeypatch):
         """A row filter that no file can match plans no scan tasks (files are skipped by their statistics)."""
-        from daft.io.paimon.paimon_scan import PaimonDataSource
-
         tasks = []
         get_tasks = PaimonDataSource.get_tasks
 
