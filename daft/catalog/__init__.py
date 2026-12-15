@@ -894,15 +894,15 @@ class Table(ABC):
         """Returns a read-only table backed by the given data.
 
         Args:
-            name (str): table table
+            name (str): table name
             data dict[str,object]: keys are column names and the values are python lists, numpy arrays, or arrow arrays.
 
         Returns:
-            DataFrame: new read-only table instance
+            Table: new read-only table instance
 
         Examples:
             >>> from daft.catalog import Table
-            >>> table = Table.from_pydict({"foo": [1, 2]})
+            >>> table = Table.from_pydict("my_table", {"foo": [1, 2]})
             >>> table.show()
             ╭───────╮
             │ foo   │
@@ -1086,7 +1086,7 @@ class Table(ABC):
         """Writes the DataFrame to this table.
 
         Args:
-            df (DataFrame): datafram to write
+            df (DataFrame): dataframe to write
             mode (str): write mode such as 'append' or 'overwrite'
             **options (Any): additional format-dependent write options
         """

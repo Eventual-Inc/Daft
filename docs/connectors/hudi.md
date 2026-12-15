@@ -40,7 +40,7 @@ Daft and Hudi have compatible type systems. Here are how types are converted acr
 
 When reading from a Hudi table into Daft:
 
-| Apachi Hudi               | Daft                          |
+| Apache Hudi               | Daft                          |
 | --------------------- | ----------------------------- |
 | **Primitive Types** |
 | `boolean`                   | [`daft.DataType.bool()`][daft.datatype.DataType.bool] |

@@ -40,7 +40,7 @@ def read_hudi(
 
         Read a Hudi table from a public S3 bucket:
         >>> from daft.io import S3Config, IOConfig
-        >>> io_config = IOConfig(s3=S3Config(region="us-west-2", anonymous=True))
+        >>> io_config = IOConfig(s3=S3Config(region_name="us-west-2", anonymous=True))
         >>> df = daft.read_hudi("s3://bucket/path/to/hudi_table/", io_config=io_config)
         >>> df.show()
     """

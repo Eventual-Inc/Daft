@@ -174,7 +174,7 @@ def read_iceberg(
 
         Read an Iceberg table from S3 using IOConfig:
         >>> from daft.io import S3Config, IOConfig
-        >>> io_config = IOConfig(s3=S3Config(region="us-west-2", anonymous=True))
+        >>> io_config = IOConfig(s3=S3Config(region_name="us-west-2", anonymous=True))
         >>> df = daft.read_iceberg("s3://bucket/path/to/iceberg/metadata.json", io_config=io_config)
         >>> df.show()
     """

@@ -58,7 +58,7 @@ def read_json(
 
         Read a JSON file from a public S3 bucket:
         >>> from daft.io import S3Config, IOConfig
-        >>> io_config = IOConfig(s3=S3Config(region="us-west-2", anonymous=True))
+        >>> io_config = IOConfig(s3=S3Config(region_name="us-west-2", anonymous=True))
         >>> df = daft.read_json("s3://path/to/files-*.json", io_config=io_config)
         >>> df.show()
     """
