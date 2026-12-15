@@ -91,3 +91,15 @@ These configurations are most often used as inputs to Daft when reading I/O func
 ::: daft.io.CosConfig
     options:
         filters: ["!^_"]
+
+::: daft.io.GravitinoConfig
+    options:
+        filters: ["!^_"]
+
+::: daft.io.GooseFSConfig
+    options:
+        filters: ["!^_"]
+
+::: daft.io.HdfsConfig
+    options:
+        filters: ["!^_"]

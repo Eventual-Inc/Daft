@@ -57,7 +57,7 @@ def read_blob(
         Read files from a public S3 bucket:
 
         >>> from daft.io import S3Config, IOConfig
-        >>> io_config = IOConfig(s3=S3Config(region="us-west-2", anonymous=True))
+        >>> io_config = IOConfig(s3=S3Config(region_name="us-west-2", anonymous=True))
         >>> df = daft.read_blob("s3://path/to/files-*.jpeg", io_config=io_config)  # doctest: +SKIP
     """
     if isinstance(path, list) and len(path) == 0:

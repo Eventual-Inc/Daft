@@ -441,8 +441,6 @@ class DataType:
 
     @classmethod
     def _infer_from_jaxtyping(cls, t: jaxtyping.AbstractArray) -> DataType:
-        print("inferring jaxtyping", t)
-
         import jaxtyping
         from jaxtyping._array_types import _FixedDim
 

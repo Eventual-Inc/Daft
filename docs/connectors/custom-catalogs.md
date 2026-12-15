@@ -40,6 +40,8 @@ A `Catalog` subclass implements these abstract methods:
 | `_create_table(ident, schema, ...)` | Create a table |
 | `_drop_namespace(ident)` | Drop a namespace |
 | `_drop_table(ident)` | Drop a table |
+| `_create_function(ident, function)` | Register a function (raise `NotImplementedError` if unsupported) |
+| `_get_function(ident)` | Look up a function by identifier |
 
 The base class provides the public methods (`get_table`, `list_tables`, `create_table_if_not_exists`, `read_table`, `write_table`, etc.) on top of these.
 
