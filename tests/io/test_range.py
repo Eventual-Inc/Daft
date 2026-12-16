@@ -21,6 +21,12 @@ def test_range_with_step():
     assert df.to_pydict() == {"id": [2, 4, 6, 8]}
 
 
+@pytest.mark.parametrize("step", [2**53, -(2**53)])
+def test_range_large_step(step):
+    end = step + (1 if step > 0 else -1)
+    assert daft.range(0, end, step).to_pydict() == {"id": list(range(0, end, step))}
+
+
 def test_range_with_step_kwargs():
     df = daft.range(2, 10, step=2)
     assert df.to_pydict() == {"id": [2, 4, 6, 8]}
