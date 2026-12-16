@@ -212,7 +212,9 @@ class DeltaLakeDataSource(DataSource):
         )
 
         if version is not None:
-            if isinstance(version, Integral) and not isinstance(version, bool):
+            if isinstance(version, bool):
+                raise TypeError("Delta Lake table version cannot be a boolean")
+            if isinstance(version, Integral):
                 requested_version = int(version)
                 latest_version = self._table.version()
                 if requested_version < 0 or requested_version > latest_version:

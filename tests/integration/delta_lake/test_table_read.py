@@ -97,6 +97,10 @@ def test_deltalake_read_versioned(tmp_path, base_table):
     updated_table = pa.Table.from_arrays(updated_columns, names=updated_column_names)
     deltalake.write_deltalake(path, updated_table, mode="overwrite", schema_mode="overwrite")
 
+    for invalid_version in [False, True]:
+        with pytest.raises(TypeError, match="boolean"):
+            daft.read_deltalake(str(path), version=invalid_version)
+
     for version in [None, 1]:
         df = daft.read_deltalake(str(path), version=version)
         expected_schema = Schema.from_pyarrow_schema(pa.schema(deltalake.DeltaTable(path).schema().to_arrow()))
