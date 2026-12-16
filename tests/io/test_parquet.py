@@ -174,6 +174,15 @@ def test_read_parquet_row_groups_require_explicit_files(tmp_path):
     assert sorted(daft.read_parquet(paths, row_groups=[[1], [0]]).to_pydict()["x"]) == [1, 2]
 
 
+def test_read_parquet_row_groups_reject_http_glob(monkeypatch):
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("HTTP glob should be rejected before file discovery")
+
+    monkeypatch.setattr("daft.io._parquet.get_tabular_files_scan", unexpected_scan)
+    with pytest.raises(ValueError, match="row_groups are only supported"):
+        daft.read_parquet(["https://example.org/data/?.parquet"], row_groups=[[1]])
+
+
 def test_read_empty_pyarrow_parquet_file(tmp_path):
     path = tmp_path / "empty.parquet"
     table = pa.table(

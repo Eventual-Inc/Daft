@@ -3,7 +3,6 @@
 
 import re
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
 
 from daft import context, runners
 from daft.api_annotations import PublicAPI
@@ -23,9 +22,7 @@ if TYPE_CHECKING:
 
 
 def _has_glob(path: str) -> bool:
-    # A signed HTTP URL may contain a query string unrelated to file selection.
-    if path.startswith(("https://", "http://")):
-        path = urlsplit(path).path
+    # The native glob matcher sees the entire path, including '?' in HTTP URLs.
     return re.search(r"(?<!\\)[*?{}\[\]]", path) is not None
 
 
