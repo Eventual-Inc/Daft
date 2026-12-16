@@ -116,9 +116,8 @@ impl ColumnRangeStatistics {
                 match (lower, upper) {
                     (Some(false), Some(false)) => TruthValue::False,
                     (Some(true), Some(true)) => TruthValue::True,
-                    (Some(true), Some(false)) => {
-                        panic!("Upper is false and lower is true; Invalid states!")
-                    }
+                    // (true, false) only comes from invalid input statistics, such as a
+                    // lower bound above the upper bound; don't prune on them
                     _ => TruthValue::Maybe,
                 }
             }
@@ -290,6 +289,24 @@ mod test {
             Some(Int32Array::from_slice("r", &[4]).into_series()),
         )?;
         assert_eq!(l.lt(&r)?.to_truth_value(), TruthValue::Maybe);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_inverted_bounds_are_maybe() -> crate::Result<()> {
+        // Invalid input stats (lower > upper) can make a predicate's lower bound
+        // true and its upper bound false; that must not prune or panic.
+        let stats = ColumnRangeStatistics::new(
+            Some(Utf8Array::from_slice("x", &["z"]).into_series()),
+            Some(Utf8Array::from_slice("x", &["a"]).into_series()),
+        )?;
+        let lit = ColumnRangeStatistics::new(
+            Some(Utf8Array::from_slice("l", &["m"]).into_series()),
+            Some(Utf8Array::from_slice("l", &["m"]).into_series()),
+        )?;
+        assert_eq!(stats.gt(&lit)?.to_truth_value(), TruthValue::Maybe);
+        assert_eq!(stats.lt(&lit)?.to_truth_value(), TruthValue::Maybe);
 
         Ok(())
     }

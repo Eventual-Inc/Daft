@@ -294,7 +294,11 @@ pub fn prune_row_groups(
         }
         if let Some(bound) = &bound_pred {
             // If stats are unavailable (or fail to convert), conservatively keep the RG.
-            let keep = match row_group_metadata_to_table_stats(metadata.row_group(rg_idx), schema) {
+            let keep = match row_group_metadata_to_table_stats(
+                metadata.row_group(rg_idx),
+                metadata.file_metadata().column_orders().map(Vec::as_slice),
+                schema,
+            ) {
                 Ok(stats) => stats.eval_expression(bound)?.to_truth_value() != TruthValue::False,
                 Err(_) => true,
             };
