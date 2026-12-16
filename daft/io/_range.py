@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, overload
 
@@ -172,11 +171,8 @@ class RangeSource(DataSource):
     async def get_tasks(self, pushdowns: Pushdowns) -> AsyncIterator[RangeSourceTask]:
         step = self._step
 
-        # Calculate the total number of elements in the range using ceiling division
-        if step > 0:
-            total_elements = math.ceil((self._end - self._start) / step)
-        else:
-            total_elements = math.ceil((self._start - self._end) / abs(step))
+        # Use integer ceiling division to avoid rounding away the last element.
+        total_elements = -((self._start - self._end) // step)
 
         # Calculate elements per partition
         elements_per_partition = total_elements // self._partitions
