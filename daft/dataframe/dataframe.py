@@ -5903,7 +5903,12 @@ class DataFrame:
             pyarrow.Table: [pyarrow Table](https://arrow.apache.org/docs/python/generated/pyarrow.Table.html) converted from a Daft DataFrame
 
         Note:
-            This call is **blocking** and will execute the DataFrame when called
+            This call is **blocking** and will execute the DataFrame when called.
+
+            The resulting schema may differ from the schema passed to `daft.from_arrow`. For
+            example, a non-nullable `string` column comes back as a nullable `large_string`
+            column. If the column has no nulls and its string offsets fit in signed 32-bit integers,
+            it can be safely cast back.
 
         Examples:
             >>> import daft
@@ -5916,6 +5921,18 @@ class DataFrame:
             ----
             a: [[1,2,3]]
             b: [[4,5,6]]
+
+            Restoring a non-nullable `string` column after an Arrow round trip:
+
+            >>> import pyarrow as pa
+            >>> schema = pa.schema([pa.field("city", pa.string(), nullable=False)])
+            >>> table = pa.table({"city": ["NYC", "LA"]}, schema=schema)
+            >>> arrow_table = daft.from_arrow(table).to_arrow()
+            >>> print(arrow_table.schema)
+            city: large_string
+            >>> arrow_table = arrow_table.cast(schema)
+            >>> print(arrow_table.schema)
+            city: string not null
 
         Tip:
             See also [DataFrame.to_arrow_iter()][daft.DataFrame.to_arrow_iter] for
