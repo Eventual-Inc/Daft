@@ -639,7 +639,12 @@ mod tests {
     use common_error::DaftResult;
     use daft_io::{IOClient, IOConfig};
     use futures::StreamExt;
-    use parquet::schema::types::Type as ParquetSchemaType;
+    use parquet::{
+        arrow::arrow_reader::ParquetRecordBatchReaderBuilder,
+        data_type::Int64Type,
+        file::{properties::WriterProperties, writer::SerializedFileWriter},
+        schema::{parser::parse_message_type, types::Type as ParquetSchemaType},
+    };
 
     use super::*;
 
@@ -761,13 +766,6 @@ mod tests {
     /// field. Daft must read them like arrow-rs does.
     #[test]
     fn test_two_level_list_of_struct() {
-        use parquet::{
-            arrow::arrow_reader::ParquetRecordBatchReaderBuilder,
-            data_type::Int64Type,
-            file::{properties::WriterProperties, writer::SerializedFileWriter},
-            schema::parser::parse_message_type,
-        };
-
         let dir = std::env::temp_dir().join("daft_test_two_level_list_of_struct");
         std::fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("test.parquet");
