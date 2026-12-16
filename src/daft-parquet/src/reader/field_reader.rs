@@ -401,24 +401,60 @@ impl FieldReaderBuilder<'_> {
         let (def_level, rep_level, nullable) =
             apply_repetition(parent_def_level, parent_rep_level, repetition);
 
-        let arrow_fields = match arrow_type {
-            arrow::datatypes::DataType::Struct(fields) => fields,
+        let struct_arrow_type = match arrow_type {
+            arrow::datatypes::DataType::Struct(_) => arrow_type,
             // A REPEATED struct surfaces as List<Struct<...>> in arrow.
             arrow::datatypes::DataType::List(f)
             | arrow::datatypes::DataType::LargeList(f)
             | arrow::datatypes::DataType::FixedSizeList(f, _)
                 if repetition == Repetition::REPEATED =>
             {
-                match f.data_type() {
-                    arrow::datatypes::DataType::Struct(inner) => inner,
-                    _ => {
-                        return Err(ParquetError::General(format!(
-                            "build_struct: expected List<Struct>, got {:?}",
-                            arrow_type
-                        )));
-                    }
-                }
+                f.data_type()
             }
+            other => {
+                return Err(ParquetError::General(format!(
+                    "build_struct: expected struct arrow type, got {:?}",
+                    other
+                )));
+            }
+        };
+        let struct_reader = self.build_struct_reader(
+            parquet_type,
+            struct_arrow_type,
+            def_level,
+            rep_level,
+            nullable,
+            leaf_idx,
+        )?;
+
+        if repetition == Repetition::REPEATED {
+            // REPEATED struct → List<Struct>. `ListArrayReader` takes the
+            // element's (struct's) def/rep levels.
+            Ok(wrap_in_list_like(
+                struct_reader,
+                arrow_type.clone(),
+                def_level,
+                rep_level,
+                false,
+            ))
+        } else {
+            Ok(struct_reader)
+        }
+    }
+
+    /// Builds a `StructArrayReader` for the fields of group `parquet_type`,
+    /// with the struct's own (already resolved) def/rep levels.
+    fn build_struct_reader(
+        &self,
+        parquet_type: &ParquetType,
+        arrow_type: &arrow::datatypes::DataType,
+        def_level: i16,
+        rep_level: i16,
+        nullable: bool,
+        leaf_idx: &mut usize,
+    ) -> ParquetResult<Box<dyn ArrayReader>> {
+        let arrow_fields = match arrow_type {
+            arrow::datatypes::DataType::Struct(fields) => fields,
             other => {
                 return Err(ParquetError::General(format!(
                     "build_struct: expected struct arrow type, got {:?}",
@@ -458,27 +494,13 @@ impl FieldReaderBuilder<'_> {
 
         let struct_dt =
             arrow::datatypes::DataType::Struct(arrow::datatypes::Fields::from(child_arrow_fields));
-        let struct_reader: Box<dyn ArrayReader> = Box::new(StructArrayReader::new(
+        Ok(Box::new(StructArrayReader::new(
             struct_dt,
             child_readers,
             def_level,
             rep_level,
             nullable,
-        ));
-
-        if repetition == Repetition::REPEATED {
-            // REPEATED struct → List<Struct>. `ListArrayReader` takes the
-            // element's (struct's) def/rep levels.
-            Ok(wrap_in_list_like(
-                struct_reader,
-                arrow_type.clone(),
-                def_level,
-                rep_level,
-                false,
-            ))
-        } else {
-            Ok(struct_reader)
-        }
+        )))
     }
 
     fn build_list(
@@ -560,15 +582,23 @@ impl FieldReaderBuilder<'_> {
 
         let items = repeated_field.get_fields();
         if is_two_level_list_group(parquet_type, repeated_field) {
-            // Element is the repeated group (treated as a struct);
-            // build_struct will see REPEATED and wrap as List<Struct>.
-            return self.build_struct(
+            // Legacy 2-level list: the repeated group itself is the element
+            // (a struct), so wrap its reader in this list's reader.
+            let element_reader = self.build_struct_reader(
                 repeated_field,
                 inner_arrow_field.data_type(),
-                list_def_level,
-                parent_rep_level,
+                elem_def_level,
+                elem_rep_level,
+                false,
                 leaf_idx,
-            );
+            )?;
+            return Ok(wrap_in_list_like(
+                element_reader,
+                arrow_type.clone(),
+                elem_def_level,
+                elem_rep_level,
+                nullable,
+            ));
         }
 
         // Standard 3-level LIST.
