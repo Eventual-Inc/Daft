@@ -152,7 +152,7 @@ def test_read_parquet_validates_arguments():
     with pytest.raises(ValueError, match="row_groups must be the same length as the list of paths provided"):
         daft.read_parquet([path], row_groups=[[0], [1]])
 
-    with pytest.raises(ValueError, match="row_groups are only supported when reading multiple"):
+    with pytest.raises(ValueError, match="row_groups are only supported with a list"):
         daft.read_parquet(path, row_groups=[[0]])
 
     with pytest.raises(
@@ -160,6 +160,27 @@ def test_read_parquet_validates_arguments():
         match="Cannot read DataFrame with infer_schema=False and schema=None",
     ):
         daft.read_parquet(path, infer_schema=False)
+
+
+def test_read_parquet_row_groups_require_explicit_files(tmp_path):
+    paths = [str(tmp_path / f"{i}.parquet") for i in range(2)]
+    for i, path in enumerate(paths):
+        papq.write_table(pa.table({"x": [i * 2, i * 2 + 1]}), path, row_group_size=1)
+
+    for pattern in ("*.parquet", "?.parquet", "[01].parquet", "{0,1}.parquet"):
+        with pytest.raises(ValueError, match="row_groups are only supported"):
+            daft.read_parquet([str(tmp_path / pattern)], row_groups=[[1]])
+
+    assert sorted(daft.read_parquet(paths, row_groups=[[1], [0]]).to_pydict()["x"]) == [1, 2]
+
+
+def test_read_parquet_row_groups_reject_http_glob(monkeypatch):
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("HTTP glob should be rejected before file discovery")
+
+    monkeypatch.setattr("daft.io._parquet.get_tabular_files_scan", unexpected_scan)
+    with pytest.raises(ValueError, match="row_groups are only supported"):
+        daft.read_parquet(["https://example.org/data/?.parquet"], row_groups=[[1]])
 
 
 def test_read_empty_pyarrow_parquet_file(tmp_path):

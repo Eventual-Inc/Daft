@@ -1,6 +1,7 @@
 # ruff: noqa: I002
 # isort: dont-add-import: from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from daft import context, runners
@@ -18,6 +19,11 @@ from daft.io.common import get_tabular_files_scan
 
 if TYPE_CHECKING:
     from daft.checkpoint import CheckpointConfig
+
+
+def _has_glob(path: str) -> bool:
+    # The native glob matcher sees the entire path, including '?' in HTTP URLs.
+    return re.search(r"(?<!\\)[*?{}\[\]]", path) is not None
 
 
 @PublicAPI
@@ -39,7 +45,9 @@ def read_parquet(
 
     Args:
         path (str): Path to Parquet file (allows for wildcards; supports remote URLs to object stores such as ``s3://`` or ``gs://``)
-        row_groups (List[int] or List[List[int]]): List of row groups to read corresponding to each file.
+        row_groups: One list of zero-based row group indices per explicit file path.
+            For a single file, use ``read_parquet(["data.parquet"], row_groups=[[0, 2]])``.
+            Wildcards are not supported when selecting row groups.
         infer_schema (bool): Whether to infer the schema of the Parquet, defaults to True.
         schema (dict[str, DataType]): A schema that is used as the definitive schema for the Parquet file if infer_schema is False, otherwise it is used as a schema hint that is applied after the schema is inferred (overriding the types of inferred columns, and appending any new columns not found during inference).
         io_config (IOConfig): Config to be used with the native downloader
@@ -96,8 +104,8 @@ def read_parquet(
 
     if isinstance(path, list) and row_groups is not None and len(path) != len(row_groups):
         raise ValueError("row_groups must be the same length as the list of paths provided.")
-    if isinstance(row_groups, list) and not isinstance(path, list):
-        raise ValueError("row_groups are only supported when reading multiple non-globbed/wildcarded files")
+    if row_groups is not None and (not isinstance(path, list) or any(_has_glob(str(item)) for item in path)):
+        raise ValueError("row_groups are only supported with a list of explicit file paths")
 
     file_format_config = FileFormatConfig.from_parquet_config(
         ParquetSourceConfig(
