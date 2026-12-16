@@ -639,7 +639,12 @@ mod tests {
     use common_error::DaftResult;
     use daft_io::{IOClient, IOConfig};
     use futures::StreamExt;
-    use parquet::schema::types::Type as ParquetSchemaType;
+    use parquet::{
+        arrow::arrow_reader::ParquetRecordBatchReaderBuilder,
+        data_type::Int64Type,
+        file::{properties::WriterProperties, writer::SerializedFileWriter},
+        schema::{parser::parse_message_type, types::Type as ParquetSchemaType},
+    };
 
     use super::*;
 
@@ -753,6 +758,83 @@ mod tests {
         match schema.fields().deref() {
             [field] => assert_eq!(field.data_type(), &DataType::LargeBinary),
             _ => panic!("one field expected"),
+        }
+    }
+
+    /// Legacy 2-level lists whose repeated group is the element (a struct):
+    /// a group named `array` or `<list>_tuple`, or a group with more than one
+    /// field. Daft must read them like arrow-rs does.
+    #[test]
+    fn test_two_level_list_of_struct() {
+        let dir = std::env::temp_dir().join("daft_test_two_level_list_of_struct");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("test.parquet");
+
+        let schema = Arc::new(
+            parse_message_type(
+                "message schema {
+                    optional group a (LIST) { repeated group array { required int64 count; } }
+                    optional group b (LIST) { repeated group b_tuple { required int64 count; } }
+                    optional group c (LIST) {
+                        repeated group element { required int64 x; optional int64 y; }
+                    }
+                }",
+            )
+            .unwrap(),
+        );
+        // Rows:
+        //   a = [{1}, {2}], null, [],   [{4}]
+        //   b = [{3}],      [],   null, [{5}, {6}]
+        //   c = [{x: 1, y: null}, {x: 2, y: 5}], null, [], [{x: 3, y: 7}]
+        let columns: [(&[i64], &[i16], &[i16]); 4] = [
+            (&[1, 2, 4], &[2, 2, 0, 1, 2], &[0, 1, 0, 0, 0]),
+            (&[3, 5, 6], &[2, 1, 0, 2, 2], &[0, 0, 0, 0, 1]),
+            (&[1, 2, 3], &[2, 2, 0, 1, 2], &[0, 1, 0, 0, 0]),
+            (&[5, 7], &[2, 3, 0, 1, 3], &[0, 1, 0, 0, 0]),
+        ];
+        let file = std::fs::File::create(&file_path).unwrap();
+        let mut writer =
+            SerializedFileWriter::new(file, schema, Arc::new(WriterProperties::default())).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        for (values, def_levels, rep_levels) in columns {
+            let mut column = row_group.next_column().unwrap().unwrap();
+            column
+                .typed::<Int64Type>()
+                .write_batch(values, Some(def_levels), Some(rep_levels))
+                .unwrap();
+            column.close().unwrap();
+        }
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        let expected =
+            ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&file_path).unwrap())
+                .unwrap()
+                .build()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+
+        let uri = file_path.to_str().unwrap();
+        let io_client = Arc::new(IOClient::new(IOConfig::default().into()).unwrap());
+        let (_, chunks, num_rows) = read_parquet_into_pyarrow(
+            uri,
+            io_client,
+            None,
+            true,
+            ParquetReadOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(num_rows, 4);
+        // One entry per column, each holding that column's arrays.
+        assert_eq!(chunks.len(), 3);
+        for (column, expected) in chunks.iter().zip(expected.columns()) {
+            let column: Vec<&dyn arrow::array::Array> = column.iter().map(|a| a.as_ref()).collect();
+            let actual = arrow::compute::concat(&column).unwrap();
+            let expected = arrow::compute::cast(expected, actual.data_type()).unwrap();
+            assert_eq!(actual.as_ref(), expected.as_ref());
         }
     }
 
