@@ -390,3 +390,20 @@ def test_write_sql_non_primitive_types_no_warning_explicit(test_db):
             x for x in w if issubclass(x.category, UserWarning) and "Detected non-primitive columns" in str(x.message)
         ]
         assert len(relevant_warnings) == 0
+
+
+@pytest.mark.integration()
+@pytest.mark.parametrize("handling, expected", [(None, "[1, 2]"), ("str", "[1, 2]"), ("bytes", b"[1, 2]")])
+def test_write_sql_fixed_size_list(tmp_path, handling, expected):
+    url = f"sqlite:///{tmp_path / 'lists.db'}"
+    dtype = daft.DataType.fixed_size_list(daft.DataType.int64(), 2)
+    df = daft.from_pydict({"items": [[1, 2]]}).select(daft.col("items").cast(dtype))
+
+    if handling is None:
+        with pytest.warns(UserWarning, match="Detected non-primitive columns.*items"):
+            df.write_sql("records", url)
+    else:
+        df.write_sql("records", url, non_primitive_handling=handling)
+
+    with sqlalchemy.create_engine(url).connect() as conn:
+        assert conn.execute(sqlalchemy.text("SELECT items FROM records")).scalar_one() == expected

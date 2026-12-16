@@ -166,7 +166,7 @@ class SQLDataSink(DataSink[dict[str, Any] | None]):
                 ("total_written_bytes", DataType.int64()),
             ]
         )
-        self._non_primitive_columns = self._detect_non_primitive_columns()
+        self.non_primitive_columns = self._detect_non_primitive_columns()
 
     def name(self) -> str:
         return "SQL Data Sink"
@@ -182,6 +182,7 @@ class SQLDataSink(DataSink[dict[str, Any] | None]):
             if (
                 dtype.is_python()
                 or dtype.is_list()
+                or dtype.is_fixed_size_list()
                 or dtype.is_struct()
                 or dtype.is_map()
                 or dtype.is_tensor()
@@ -226,13 +227,13 @@ class SQLDataSink(DataSink[dict[str, Any] | None]):
 
         This mutates ``pdf`` in-place.
         """
-        if not self._non_primitive_columns:
+        if not self.non_primitive_columns:
             return
 
         handling = self.non_primitive_handling
 
         if handling == "error":
-            cols = ", ".join(self._non_primitive_columns)
+            cols = ", ".join(self.non_primitive_columns)
             raise ValueError(
                 "Cannot write non-primitive columns "
                 f"{cols} to SQL when non_primitive_handling='error'. "
@@ -247,11 +248,11 @@ class SQLDataSink(DataSink[dict[str, Any] | None]):
             raise ValueError(f"Invalid non_primitive_handling value: {handling!r}")
 
         if mode == "str":
-            for col in self._non_primitive_columns:
+            for col in self.non_primitive_columns:
                 if col in pdf.columns:
                     pdf[col] = pdf[col].map(self._coerce_value_to_str)
         else:
-            for col in self._non_primitive_columns:
+            for col in self.non_primitive_columns:
                 if col in pdf.columns:
                     pdf[col] = pdf[col].map(self._coerce_value_to_bytes)
 

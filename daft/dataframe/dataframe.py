@@ -992,18 +992,7 @@ class DataFrame:
         )
 
         if non_primitive_handling is None:
-            # Check for non-primitive types in the schema and warn if found
-            non_primitive_cols = [
-                field.name
-                for field in self.schema()
-                if field.dtype.is_python()
-                or field.dtype.is_list()
-                or field.dtype.is_struct()
-                or field.dtype.is_map()
-                or field.dtype.is_tensor()
-                or field.dtype.is_image()
-                or field.dtype.is_embedding()
-            ]
+            non_primitive_cols = sink.non_primitive_columns
             if non_primitive_cols:
                 warnings.warn(
                     f"Detected non-primitive columns: {non_primitive_cols}. Writing as text (default). Set `non_primitive_handling` to control or suppress.",
