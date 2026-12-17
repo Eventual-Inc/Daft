@@ -1,6 +1,6 @@
 # Hugging Face Datasets
 
-Daft has native support for reading from and writing to [Hugging Face datasets](https://huggingface.co/datasets).
+Daft has native support for reading from and writing to [Hugging Face datasets](https://huggingface.co/datasets), as well as reading from [Hugging Face Storage Buckets](https://huggingface.co/docs/hub/storage-buckets).
 
 To install all dependencies required for Daft's Hugging Face integrations, use the `huggingface` feature:
 ```
@@ -72,6 +72,29 @@ Not only can you read entire datasets, but you can also read individual files fr
     df = daft.read_parquet("hf://datasets/username/dataset_name/**/*.parquet")
     ```
 
+## Reading From a Storage Bucket
+
+Daft can read files from [Hugging Face Storage Buckets](https://huggingface.co/docs/hub/storage-buckets) using the `hf://buckets/` prefix with any path-based reader (such as [`daft.read_parquet()`][daft.read_parquet], [`daft.read_csv()`][daft.read_csv], or [`daft.read_json()`][daft.read_json]). [Xet-accelerated reads](#xet-accelerated-reads) are enabled by default.
+
+=== "🐍 Python"
+
+    ```python
+    import daft
+
+    # read a single Parquet file
+    df = daft.read_parquet("hf://buckets/username/my-bucket/data.parquet")
+
+    # read all Parquet files under a prefix using a glob pattern
+    df = daft.read_parquet("hf://buckets/username/my-bucket/data/**/*.parquet")
+
+    # or read a directory directly
+    df = daft.read_parquet("hf://buckets/username/my-bucket/data/")
+    ```
+
+Buckets are not versioned, so `@revision` syntax does not apply. For private buckets, pass your Hugging Face token via [`HuggingFaceConfig`](#authentication).
+
+Native `hf://buckets/` support is currently read-only. To write to a Storage Bucket from Daft, use the [S3-compatible API](https://huggingface.co/docs/hub/storage-buckets-s3) with [`S3Config`][daft.io.S3Config].
+
 ## Writing to a Dataset
 
 Daft is able to write Parquet files to Hugging Face datasets using [`DataFrame.write_huggingface`][daft.DataFrame.write_huggingface]. Daft supports [Content-Defined Chunking](https://huggingface.co/blog/parquet-cdc) and [Xet](https://huggingface.co/blog/xet-on-the-hub) for faster, deduplicated writes.
@@ -135,7 +158,7 @@ You can also set the `HF_HUB_DISABLE_XET=1` environment variable to force HTTP-o
 
 ## Authentication
 
-The `token` parameter in [`HuggingFaceConfig`][daft.io.HuggingFaceConfig] can be used to specify a Hugging Face access token for requests that require authentication (e.g. reading private datasets or writing to a dataset).
+The `token` parameter in [`HuggingFaceConfig`][daft.io.HuggingFaceConfig] can be used to specify a Hugging Face access token for requests that require authentication (e.g. reading private datasets or buckets, or writing to a dataset).
 
 Example of reading a dataset with a specified token:
 
