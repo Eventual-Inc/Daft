@@ -429,6 +429,18 @@ pub struct AzureBlobSource {
 
 impl AzureBlobSource {
     pub async fn get_client(config: &AzureConfig, uri: &str) -> super::Result<Arc<Self>> {
+        let endpoint_url = config
+            .endpoint_url
+            .clone()
+            .or_else(|| std::env::var("AZURE_ENDPOINT_URL").ok());
+        Self::get_client_with_endpoint(config, uri, endpoint_url).await
+    }
+
+    async fn get_client_with_endpoint(
+        config: &AzureConfig,
+        uri: &str,
+        endpoint_url: Option<String>,
+    ) -> super::Result<Arc<Self>> {
         let parsed_uri = parse_azure_uri(uri)?;
 
         let storage_account = if let Some(account_name) = parsed_uri.account_name {
@@ -494,11 +506,6 @@ impl AzureBlobSource {
             log::warn!("Azure credentials resolution failed. Defaulting to anonymous mode.");
         }
 
-        let endpoint_url = if let Some(endpoint_url) = &config.endpoint_url {
-            Some(endpoint_url.clone())
-        } else {
-            std::env::var("AZURE_ENDPOINT_URL").ok()
-        };
         let use_fabric_endpoint = config.use_fabric_endpoint || parsed_uri.is_fabric_endpoint;
         let endpoint = if let Some(endpoint_url) = endpoint_url {
             endpoint_url
@@ -1287,9 +1294,10 @@ mod tests {
             anonymous: true,
             ..Default::default()
         };
-        let container_at_host = AzureBlobSource::get_client(
+        let container_at_host = AzureBlobSource::get_client_with_endpoint(
             &config,
             "abfss://ws-guid@onelake.dfs.fabric.microsoft.com/lh-guid/Files/x.parquet",
+            None,
         )
         .await
         .unwrap();
@@ -1298,9 +1306,10 @@ mod tests {
             "https://onelake.blob.fabric.microsoft.com/"
         );
 
-        let host_first = AzureBlobSource::get_client(
+        let host_first = AzureBlobSource::get_client_with_endpoint(
             &config,
             "abfss://onelake.dfs.fabric.microsoft.com/ws-guid/lh-guid/Files/x.parquet",
+            None,
         )
         .await
         .unwrap();
@@ -1309,9 +1318,10 @@ mod tests {
             "https://onelake.blob.fabric.microsoft.com/"
         );
 
-        let standard_storage = AzureBlobSource::get_client(
+        let standard_storage = AzureBlobSource::get_client_with_endpoint(
             &config,
             "abfss://container@myaccount.dfs.core.windows.net/path/x.parquet",
+            None,
         )
         .await
         .unwrap();
