@@ -87,7 +87,7 @@ While `attrs`, `keys`, and `metadata` functions simplify metadata scans, most wo
 
 It's generally recommended to leverage `daft.Hdf5File.to_tempfile()` if your data resides on remote object stores. Opening a `h5py.File` object directly incurs many seeks across the network and is not recommended for remote data.
 
-To demonstrate the full materialization of the hdf5 datasets, we'll peak under the hood of the a UDF that powers the [DROID](../../datasets/droid.md) trajectory api.
+To demonstrate the full materialization of the hdf5 datasets, we'll peak under the hood of the a UDF that powers the [DROID](../datasets/droid.md) trajectory api.
 
 ```python
 import daft
