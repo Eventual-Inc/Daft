@@ -40,7 +40,7 @@ tasks across a Daft query, while users interact with functions like
 
 This pattern also exists inside Daft itself. The
 [`daft.functions.ai`](../api/ai.md) module exposes high-level functions like
-[`prompt`](../api/functions/prompt.md),
+[`prompt`](../ai-functions/prompt.md),
 [`embed_text`](../api/functions/embed_text.md),
 [`embed_image`](../api/functions/embed_image.md),
 [`classify_text`](../api/functions/classify_text.md), and
