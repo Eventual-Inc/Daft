@@ -16,7 +16,9 @@ use daft_core::{
 };
 use daft_dsl::{
     ExprRef,
-    functions::{FunctionArgs, FunctionModule, FunctionRegistry, ScalarUDF, UnaryArg},
+    functions::{
+        FunctionArgs, FunctionModule, FunctionRegistry, ScalarUDF, UnaryArg, scalar::EvalContext,
+    },
 };
 use date_arithmetic::{AddMonths, DateAdd, DateDiff, DateSub, MonthsBetween};
 use date_construction::{MakeDate, MakeTimestamp, MakeTimestampLtz};
@@ -34,6 +36,20 @@ use crate::total::{
     TotalDays, TotalHours, TotalMicroseconds, TotalMilliseconds, TotalMinutes, TotalNanoseconds,
     TotalSeconds,
 };
+
+/// Broadcasts length-1 arguments (e.g. literals) to the batch's row count, for kernels that zip
+/// their arguments row by row. Scalar options such as a timezone must be unpacked beforehand.
+pub(crate) fn broadcast_args<const N: usize>(
+    mut args: [Series; N],
+    ctx: &EvalContext,
+) -> DaftResult<[Series; N]> {
+    for s in &mut args {
+        if s.len() == 1 && ctx.row_count != 1 {
+            *s = s.broadcast(ctx.row_count)?;
+        }
+    }
+    Ok(args)
+}
 
 pub struct TemporalFunctions;
 
