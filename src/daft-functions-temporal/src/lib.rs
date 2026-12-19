@@ -38,22 +38,17 @@ use crate::total::{
 };
 
 /// Broadcasts length-1 arguments (e.g. literals) to the batch's row count, for kernels that zip
-/// their arguments row by row.
-pub(crate) fn broadcast_args(
-    inputs: FunctionArgs<Series>,
+/// their arguments row by row. Scalar options such as a timezone must be unpacked beforehand.
+pub(crate) fn broadcast_args<const N: usize>(
+    mut args: [Series; N],
     ctx: &EvalContext,
-) -> DaftResult<FunctionArgs<Series>> {
-    let args = inputs
-        .iter()
-        .map(|arg| {
-            arg.map(|s| match s.len() {
-                1 if ctx.row_count != 1 => s.broadcast(ctx.row_count),
-                _ => Ok(s.clone()),
-            })
-            .transpose()
-        })
-        .collect::<DaftResult<_>>()?;
-    Ok(FunctionArgs::new_unchecked(args))
+) -> DaftResult<[Series; N]> {
+    for s in &mut args {
+        if s.len() == 1 && ctx.row_count != 1 {
+            *s = s.broadcast(ctx.row_count)?;
+        }
+    }
+    Ok(args)
 }
 
 pub struct TemporalFunctions;

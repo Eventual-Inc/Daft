@@ -1122,6 +1122,31 @@ def test_make_timestamp_ltz_with_timezone() -> None:
 
 
 @pytest.mark.parametrize(
+    "fn, timezone_name, expected_hours",
+    [
+        pytest.param(make_timestamp, "UTC", [12, 12], id="make_timestamp"),
+        # 12:00 EST = 17:00 UTC, 12:00 EDT = 16:00 UTC
+        pytest.param(make_timestamp_ltz, "US/Eastern", [17, 16], id="ltz"),
+    ],
+)
+def test_make_timestamp_with_timezone_multi_row(fn, timezone_name, expected_hours) -> None:
+    # The scalar timezone must not be broadcast with the row-wise arguments (issue #7712).
+    df = daft.from_pydict({"y": [2021, 2020], "m": [1, 6], "d": [1, 2], "mi": [0, 30]})
+    expected = [
+        datetime(2021, 1, 1, expected_hours[0], 0, tzinfo=timezone.utc),
+        datetime(2020, 6, 2, expected_hours[1], 30, tzinfo=timezone.utc),
+    ]
+
+    result = df.select(
+        fn(col("y"), col("m"), col("d"), lit(12), col("mi"), lit(0.0), timezone=timezone_name).alias("ts")
+    ).to_pydict()
+    assert result["ts"] == expected
+
+    sql = f"SELECT {fn.__name__}(y, m, d, 12, mi, 0.0, '{timezone_name}') AS ts FROM df"
+    assert daft.sql(sql, df=df).to_pydict()["ts"] == expected
+
+
+@pytest.mark.parametrize(
     "fn, tzinfo",
     [pytest.param(make_timestamp, None, id="make_timestamp"), pytest.param(make_timestamp_ltz, timezone.utc, id="ltz")],
 )

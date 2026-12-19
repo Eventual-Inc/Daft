@@ -217,7 +217,8 @@ impl ScalarUDF for AddMonths {
         inputs: FunctionArgs<Series>,
         ctx: &daft_dsl::functions::scalar::EvalContext,
     ) -> DaftResult<Series> {
-        let AddMonthsArgs { input, months } = broadcast_args(inputs, ctx)?.try_into()?;
+        let AddMonthsArgs { input, months } = inputs.try_into()?;
+        let [input, months] = broadcast_args([input, months], ctx)?;
         let date_series = input.cast(&DataType::Date)?;
         let months_i32 = months.cast(&DataType::Int32)?;
         let date_arr = date_series.date()?;
@@ -351,7 +352,8 @@ impl ScalarUDF for MonthsBetween {
         let MonthsBetweenArgs {
             end_date,
             start_date,
-        } = broadcast_args(inputs, ctx)?.try_into()?;
+        } = inputs.try_into()?;
+        let [end_date, start_date] = broadcast_args([end_date, start_date], ctx)?;
 
         // Cast both inputs to a tz-naive microsecond Timestamp. Casting strips the
         // timezone label without shifting the underlying i64, so the comparison is

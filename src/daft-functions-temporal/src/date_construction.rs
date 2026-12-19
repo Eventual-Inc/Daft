@@ -35,7 +35,8 @@ impl ScalarUDF for MakeDate {
         inputs: FunctionArgs<Series>,
         ctx: &daft_dsl::functions::scalar::EvalContext,
     ) -> DaftResult<Series> {
-        let MakeDateArgs { year, month, day } = broadcast_args(inputs, ctx)?.try_into()?;
+        let MakeDateArgs { year, month, day } = inputs.try_into()?;
+        let [year, month, day] = broadcast_args([year, month, day], ctx)?;
         let year_i32 = year.cast(&DataType::Int32)?;
         let month_i32 = month.cast(&DataType::Int32)?;
         let day_i32 = day.cast(&DataType::Int32)?;
@@ -125,7 +126,9 @@ impl ScalarUDF for MakeTimestamp {
             minute,
             second,
             timezone,
-        } = broadcast_args(inputs, ctx)?.try_into()?;
+        } = inputs.try_into()?;
+        let [year, month, day, hour, minute, second] =
+            broadcast_args([year, month, day, hour, minute, second], ctx)?;
 
         let year_i32 = year.cast(&DataType::Int32)?;
         let month_i32 = month.cast(&DataType::Int32)?;
@@ -292,7 +295,9 @@ impl ScalarUDF for MakeTimestampLtz {
             minute,
             second,
             timezone,
-        } = broadcast_args(inputs, ctx)?.try_into()?;
+        } = inputs.try_into()?;
+        let [year, month, day, hour, minute, second] =
+            broadcast_args([year, month, day, hour, minute, second], ctx)?;
 
         let year_i32 = year.cast(&DataType::Int32)?;
         let month_i32 = month.cast(&DataType::Int32)?;
