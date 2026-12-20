@@ -22,6 +22,7 @@ Each project installs and versions independently of Daft.
 | [daft-geo](#daft-geo) | Native ABI / Datatypes | [daft-engine/daft-geo](https://github.com/daft-engine/daft-geo) | Geospatial prototype showing native functions and extension-backed datatypes. |
 | [daft-qdrant](#daft-qdrant) | Python UDF-based | [qdrant-labs/daft-qdrant](https://github.com/qdrant-labs/daft-qdrant) | Write vector embeddings and their payloads into [Qdrant](https://qdrant.tech/) collections. |
 | [daft-doris](#daft-doris) | Custom DataSource/DataSink | [jiangxt2/daft-doris](https://github.com/jiangxt2/daft-doris) | Apache Doris reads and HTTP Stream Load writes for Daft. |
+| [daft-paymos](#daft-paymos) | Python UDF-based | [Paymos-labs/daft-paymos](https://github.com/Paymos-labs/daft-paymos) | Exact-Decimal invoice analytics, Payment Channel deposit feeds, and HMAC-SHA256 webhook verification UDFs for [Paymos](https://paymos.io/). |
 
 To propose a new extension for this list, open a PR against this page.
 
@@ -226,3 +227,42 @@ release cadence. The current release supports Python 3.12–3.13 and Daft
 alongside a newer Daft release may cause the resolver to install Daft 0.7.23.
 See the [`daft-doris` repository](https://github.com/jiangxt2/daft-doris#readme)
 for supported scope, compatibility information, and limitations.
+
+## daft-paymos
+
+`daft-paymos` connects Daft DataFrames to [Paymos](https://paymos.io/) Merchant
+API v1 invoices, cursor-paginated Payment Channel deposits, and signed webhook
+events using vectorized batch UDFs and exact-Decimal settlement aggregation.
+
+```bash
+pip install "daft-paymos[daft] @ git+https://github.com/Paymos-labs/daft-paymos.git"
+```
+
+!!! note
+
+    `daft-paymos` is currently installed directly from GitHub while PyPI
+    publishing is being finalized.
+
+```python
+import os
+from daft_paymos import (
+    PaymosClient,
+    aggregate_settlements_daft,
+    read_paymos_invoices,
+    reconcile_invoices_daft,
+)
+
+client = PaymosClient(
+    api_key=os.environ["PAYMOS_API_KEY"],
+    api_secret=os.environ["PAYMOS_API_SECRET"],
+)
+
+invoices_df = read_paymos_invoices(client, project_id="prj_demo", limit=50)
+reconciled_df = reconcile_invoices_daft(invoices_df)
+summary_df = aggregate_settlements_daft(reconciled_df)
+summary_df.show()
+```
+
+See the [daft-paymos README](https://github.com/Paymos-labs/daft-paymos#readme)
+for vectorized webhook verification UDFs (`verify_paymos_webhook_udf`),
+channel-deposit feeds, and spreadsheet-safe CSV exports.
