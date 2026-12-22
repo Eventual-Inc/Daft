@@ -812,4 +812,82 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Parquet TIME(MILLIS) (Arrow Time32) columns are read as Daft times in
+    /// microseconds, and don't stop other columns from being read.
+    #[test]
+    fn test_read_time_millis() {
+        use arrow::{
+            array::{Array, Int64Array, Time32MillisecondArray, Time64MicrosecondArray},
+            datatypes::{
+                DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
+                TimeUnit as ArrowTimeUnit,
+            },
+        };
+        use parquet::arrow::ArrowWriter;
+
+        let dir = std::env::temp_dir().join("daft_test_read_time_millis");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("test.parquet");
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int64, false),
+            ArrowField::new("t", ArrowDataType::Time32(ArrowTimeUnit::Millisecond), true),
+        ]));
+        let file = std::fs::File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        let batch = arrow::array::RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Time32MillisecondArray::from(vec![
+                    Some(1_000),
+                    None,
+                    Some(86_399_999),
+                ])),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let uri = file_path.to_str().unwrap().to_string();
+        let io_client = Arc::new(IOClient::new(IOConfig::default().into()).unwrap());
+        let runtime = get_io_runtime(true);
+
+        let table = runtime
+            .block_on_current_thread(read_parquet_into_recordbatch(
+                &uri,
+                io_client.clone(),
+                None,
+                ParquetReadOptions::default(),
+            ))
+            .unwrap();
+        let t = table.get_column(1);
+        assert_eq!(
+            t.data_type(),
+            &daft_core::prelude::DataType::Time(daft_core::prelude::TimeUnit::Microseconds)
+        );
+        let t = t.to_arrow().unwrap();
+        let t = t.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap();
+        assert_eq!(
+            t.iter().collect::<Vec<_>>(),
+            vec![Some(1_000_000), None, Some(86_399_999_000)]
+        );
+
+        let table = runtime
+            .block_on_current_thread(read_parquet_into_recordbatch(
+                &uri,
+                io_client,
+                None,
+                ParquetReadOptions {
+                    columns: Some(vec!["id".to_string()]),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert_eq!(table.num_columns(), 1);
+        assert_eq!(table.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
