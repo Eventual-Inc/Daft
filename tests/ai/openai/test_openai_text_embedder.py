@@ -126,6 +126,22 @@ def test_custom_base_url_dimensions_none_probes_for_non_native_model():
         )
 
 
+def test_custom_base_url_uses_given_dimensions_for_non_native_model():
+    descriptor = OpenAITextEmbedderDescriptor(
+        provider_name="openai",
+        provider_options={"api_key": "test-key", "base_url": "http://localhost:1234/v1"},
+        model_name="BAAI/bge-m3",
+        dimensions=1024,
+    )
+
+    with patch("daft.ai.openai.protocols.text_embedder.OpenAIClient") as mock_openai_client:
+        dimensions = descriptor.get_dimensions()
+
+    assert dimensions.size == 1024
+    assert dimensions.dtype == DataType.float32()
+    mock_openai_client.assert_not_called()
+
+
 def test_custom_base_url_passes_dimensions_param_through(mock_client):
     embedder = OpenAITextEmbedder(
         provider_options={"api_key": "test-key", "base_url": "http://localhost:1234/v1"},
