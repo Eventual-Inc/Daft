@@ -123,7 +123,10 @@ class OpenAITextEmbedderDescriptor(TextEmbedderDescriptor):
 
     def get_dimensions(self) -> EmbeddingDimensions:
         if self.dimensions is not None:
-            return EmbeddingDimensions(size=self.dimensions, dtype=_models[self.model_name].dimensions.dtype)
+            # A custom `base_url` can serve models that have no profile here.
+            model = _models.get(self.model_name)
+            dtype = model.dimensions.dtype if model is not None else DataType.float32()
+            return EmbeddingDimensions(size=self.dimensions, dtype=dtype)
 
         if self.provider_options.get("base_url") is not None and self.model_name not in _models:
             try:
