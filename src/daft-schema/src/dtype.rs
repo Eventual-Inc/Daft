@@ -1048,6 +1048,10 @@ impl TryFrom<&arrow_schema::DataType> for DataType {
             arrow_schema::DataType::Date32 => Self::Date,
             arrow_schema::DataType::Date64 => Self::Timestamp(TimeUnit::Milliseconds, None),
             arrow_schema::DataType::Time64(time_unit) => Self::Time(time_unit.into()),
+            // Daft times are 64-bit, in microseconds or nanoseconds. Time32 (seconds or
+            // milliseconds, e.g. Parquet TIME(MILLIS)) is widened to microseconds;
+            // `LogicalArray<TimeType>::from_arrow` converts the values.
+            arrow_schema::DataType::Time32(_) => Self::Time(TimeUnit::Microseconds),
 
             arrow_schema::DataType::Duration(time_unit) => Self::Duration(time_unit.into()),
             arrow_schema::DataType::Interval(IntervalUnit::MonthDayNano) => Self::Interval,

@@ -377,6 +377,13 @@ impl FromArrow for LogicalArray<TimeType> {
         let target_convert = field.to_physical();
         let target_convert_arrow = target_convert.dtype.to_arrow()?;
 
+        // Time32 values are seconds or milliseconds: convert them to the unit of
+        // the Daft type before taking the raw 64-bit values.
+        let arrow_arr = if matches!(arrow_arr.data_type(), arrow::datatypes::DataType::Time32(_)) {
+            arrow::compute::cast(arrow_arr.as_ref(), &field.dtype.to_arrow()?)?
+        } else {
+            arrow_arr
+        };
         let physical_arrow_array = arrow::compute::cast(arrow_arr.as_ref(), &target_convert_arrow)?;
 
         let physical =
