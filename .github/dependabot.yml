@@ -1,0 +1,56 @@
+version: 2
+updates:
+- package-ecosystem: pip
+  directory: /
+  schedule:
+    interval: monthly
+  exclude-paths:
+  - "benchmarking/**"
+  groups:
+    # Python updates are mainly dev-only, so we can group them together.
+    all:
+      patterns:
+      - "*"
+
+# Example benchmark environments, not daft or development dependencies
+- package-ecosystem: pip
+  directories:
+  - "/benchmarking/ai/*"
+  - "/benchmarking/parquet"
+  schedule:
+    interval: monthly
+  open-pull-requests-limit: 0
+  ignore:
+  - dependency-name: "*"
+
+- package-ecosystem: cargo
+  directory: /
+  schedule:
+    interval: monthly
+  ignore:
+    # Ignore arrow-rs related updates.
+  - dependency-name: "arrow-array"
+  - dependency-name: "arrow-buffer"
+  - dependency-name: "arrow-data"
+  - dependency-name: "arrow-schema"
+  - dependency-name: "arrow-flight"
+  - dependency-name: "arrow-ipc"
+  groups:
+    # Will group all minor and patch updates together.
+    # Major updates will be kept separate.
+    minor:
+      patterns:
+      - "*"
+      update-types:
+      - minor
+      - patch
+
+- package-ecosystem: github-actions
+  directory: /
+  schedule:
+    interval: monthly
+  groups:
+    # Will group all updates together.
+    all:
+      patterns:
+      - "*"
