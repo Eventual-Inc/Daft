@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import threading
 import typing
 import warnings
@@ -192,7 +193,6 @@ class DataType:
 
         import datetime
         import decimal
-        import importlib
         from typing import is_typeddict
 
         import daft.file
@@ -211,11 +211,13 @@ class DataType:
                 type_obj = type_or_path
             elif isinstance(type_or_path, str):
                 module_name, type_name = type_or_path.rsplit(".", 1)
-                try:
-                    module = importlib.import_module(module_name)
-                    type_obj = getattr(module, type_name)
-                except (ImportError, AttributeError):
+                module = sys.modules.get(module_name)
+                if module is None:
                     return False
+                candidate = getattr(module, type_name, None)
+                if candidate is None:
+                    return False
+                type_obj = candidate
             else:
                 raise ValueError("`type_or_path` must be type or string")
 

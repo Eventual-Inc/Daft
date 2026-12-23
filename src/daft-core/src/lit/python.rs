@@ -322,14 +322,7 @@ impl Literal {
     ///
     /// NOTE: Make sure this matches the logic in `DataType.infer_from_type` in Python
     pub fn from_pyobj(ob: &Bound<PyAny>, dtype: Option<&DataType>) -> PyResult<Self> {
-        fn isinstance_impl(
-            ob: &Bound<PyAny>,
-            module: &Bound<PyString>,
-            ty: &Bound<PyString>,
-        ) -> PyResult<bool> {
-            let ty_obj = ob.py().import(module)?.getattr(ty)?;
-            ob.is_instance(&ty_obj)
-        }
+        let mut sys_modules = None;
 
         fn get_numpy_scalar<'py>(ob: &'py Bound<PyAny>) -> PyResult<Bound<'py, PyAny>> {
             ob.call_method0(intern!(ob.py(), "item"))
@@ -337,8 +330,13 @@ impl Literal {
 
         macro_rules! isinstance {
             ($ob:expr, $module:expr, $ty:expr) => {
-                isinstance_impl($ob, intern!($ob.py(), $module), intern!($ob.py(), $ty))
-                    .unwrap_or(false)
+                isinstance_in_loaded_module(
+                    $ob,
+                    &mut sys_modules,
+                    intern!($ob.py(), $module),
+                    intern!($ob.py(), $ty),
+                )
+                .unwrap_or(false)
             };
         }
 
@@ -397,7 +395,7 @@ impl Literal {
             pytuple_to_struct_lit(ob, dtype)?
         } else if isinstance!(ob, "pydantic", "BaseModel") {
             pydantic_model_to_struct_lit(ob, dtype)?
-        } else if isinstance!(ob, "decimal", "Decimal") {
+        } else if isinstance!(ob, "decimal", "Decimal") || isinstance!(ob, "_decimal", "Decimal") {
             pydecimal_to_decimal_lit(ob)?
         } else if isinstance!(ob, "numpy", "ndarray")
             || isinstance!(ob, "torch", "Tensor")
@@ -462,6 +460,38 @@ impl Literal {
 
         Ok(lit)
     }
+}
+
+/// Check `isinstance(ob, getattr(sys.modules[module], ty))` without importing unloaded modules.
+///
+/// A live Python object cannot be an instance of a class whose defining top-level module has not
+/// yet been loaded into `sys.modules`. Using `sys.modules` avoids cold-importing heavy optional
+/// dependencies (e.g. `torch`, `tensorflow`, `jax`, `cupy`, `pydantic`) on compute worker threads
+/// and avoids per-row `importlib` lookups when optional packages are not installed.
+fn isinstance_in_loaded_module<'py>(
+    ob: &Bound<'py, PyAny>,
+    sys_modules: &mut Option<Bound<'py, PyDict>>,
+    module: &Bound<'py, PyString>,
+    ty: &Bound<'py, PyString>,
+) -> PyResult<bool> {
+    let modules = match sys_modules {
+        Some(m) => m,
+        None => {
+            let py = ob.py();
+            let m = py
+                .import(intern!(py, "sys"))?
+                .getattr(intern!(py, "modules"))?
+                .cast_into::<PyDict>()?;
+            sys_modules.insert(m)
+        }
+    };
+    let Some(module_obj) = modules.get_item(module)? else {
+        return Ok(false);
+    };
+    if module_obj.is_none() {
+        return Ok(false);
+    }
+    ob.is_instance(&module_obj.getattr(ty)?)
 }
 
 fn pydatetime_to_timestamp_lit(ob: &Bound<PyAny>) -> PyResult<Literal> {
