@@ -635,11 +635,16 @@ pub fn read_parquet_statistics(
 mod tests {
     use std::{ops::Deref, path::PathBuf, sync::Arc};
 
-    use arrow::datatypes::DataType;
+    use arrow::{
+        array::{Array, Int64Array, Time32MillisecondArray, Time64MicrosecondArray},
+        datatypes::{
+            DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit as ArrowTimeUnit,
+        },
+    };
     use common_error::DaftResult;
     use daft_io::{IOClient, IOConfig};
     use futures::StreamExt;
-    use parquet::schema::types::Type as ParquetSchemaType;
+    use parquet::{arrow::ArrowWriter, schema::types::Type as ParquetSchemaType};
 
     use super::*;
 
@@ -817,22 +822,13 @@ mod tests {
     /// microseconds, and don't stop other columns from being read.
     #[test]
     fn test_read_time_millis() {
-        use arrow::{
-            array::{Array, Int64Array, Time32MillisecondArray, Time64MicrosecondArray},
-            datatypes::{
-                DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
-                TimeUnit as ArrowTimeUnit,
-            },
-        };
-        use parquet::arrow::ArrowWriter;
-
         let dir = std::env::temp_dir().join("daft_test_read_time_millis");
         std::fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("test.parquet");
 
         let schema = Arc::new(ArrowSchema::new(vec![
-            ArrowField::new("id", ArrowDataType::Int64, false),
-            ArrowField::new("t", ArrowDataType::Time32(ArrowTimeUnit::Millisecond), true),
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("t", DataType::Time32(ArrowTimeUnit::Millisecond), true),
         ]));
         let file = std::fs::File::create(&file_path).unwrap();
         let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
