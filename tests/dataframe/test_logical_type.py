@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import _decimal
+import importlib.abc
+import sys
+
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -100,3 +104,38 @@ def test_fixed_shape_tensor_type_df() -> None:
     df = df.collect()
     arrow_table = df.to_arrow()
     assert arrow_table["tensor"].type == pa.fixed_shape_tensor(pa.int64(), shape)
+
+
+def test_python_cast_and_type_inference_do_not_import_unloaded_ml_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocked = {"torch", "tensorflow", "jax", "cupy", "pydantic"}
+    attempted: list[str] = []
+
+    class BlockUnloadedFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname: str, path: object = None, target: object = None) -> None:
+            if fullname.split(".", 1)[0] in blocked:
+                attempted.append(fullname)
+                raise ModuleNotFoundError(f"Blocked cold import of {fullname}", name=fullname)
+            return None
+
+    for mod_name in [m for m in sys.modules if m.split(".", 1)[0] in blocked]:
+        monkeypatch.delitem(sys.modules, mod_name)
+    monkeypatch.setattr(sys, "meta_path", [BlockUnloadedFinder(), *sys.meta_path])
+
+    with pytest.warns(UserWarning, match="pandas.Series"):
+        assert DataType.infer_from_type(pd.Series) == DataType.list(DataType.python())
+    assert attempted == []
+
+    s = Series.from_pylist(
+        [[1, 2, 3], np.arange(3), pd.Series([1.1, 2, 3]), None],
+        dtype=DataType.python(),
+    )
+    out = s.cast(DataType.embedding(DataType.float32(), 3)).to_pylist()
+    assert len(out) == 4 and out[3] is None
+    assert attempted == []
+
+    monkeypatch.delitem(sys.modules, "decimal", raising=False)
+    dec = Series.from_pylist([_decimal.Decimal("12.34"), None], dtype=DataType.python())
+    assert dec.cast(DataType.decimal128(10, 2)).to_pylist() == [_decimal.Decimal("12.34"), None]
+    assert attempted == []
