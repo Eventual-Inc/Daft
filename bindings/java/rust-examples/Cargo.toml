@@ -1,0 +1,9 @@
+[package]
+name="daft-rust-examples"
+version="0.1.0"
+edition="2021"
+[dependencies]
+daft-core={path="../../daft-src/src/daft-core",default-features=false}
+daft-dsl={path="../../daft-src/src/daft-dsl",default-features=false}
+daft-recordbatch={path="../../daft-src/src/daft-recordbatch",default-features=false}
+[workspace]

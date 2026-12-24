@@ -1,0 +1,8 @@
+[package]
+name="nb_py_serde"
+version="0.1.0"
+edition="2021"
+[lib]
+name="nb_py_serde"
+crate-type=["cdylib"]
+[workspace]

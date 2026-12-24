@@ -1,0 +1,28 @@
+[package]
+name = "nb_daft_core"
+version = "0.3.0-dev0"
+edition = "2021"
+
+[lib]
+name = "nb_daft_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 8
+debug = false
+strip = true
+
+[dependencies]
+daft-core = { path = "../../../../daft-src/src/daft-core", default-features = false }
+daft-schema = { path = "../../../../daft-src/src/daft-schema", default-features = false }
+daft-dsl = { path = "../../../../daft-src/src/daft-dsl", default-features = false }
+daft-recordbatch = { path = "../../../../daft-src/src/daft-recordbatch", default-features = false }
+daft-micropartition = { path = "../../../../daft-src/src/daft-micropartition", default-features = false }
+daft-csv = { path = "../../../../daft-src/src/daft-csv", default-features = false }
+daft-io = { path = "../../../../daft-src/src/daft-io", default-features = false }
+daft-functions-utf8 = { path = "../../../../daft-src/src/daft-functions-utf8", default-features = false }
+serde_json = "1"
+
+[workspace]

@@ -1,0 +1,8 @@
+[package]
+name="nb_treenode"
+version="0.1.0"
+edition="2021"
+[lib]
+name="nb_treenode"
+crate-type=["cdylib"]
+[workspace]
