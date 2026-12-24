@@ -101,7 +101,11 @@ class _ImageClassificationExpression:
         if len(image_series) == 0:
             return []
 
-        images = [pil_image.fromarray(image) for image in image_series]
+        # Pillow expects grayscale images as (height, width), even when either dimension is 1.
+        images = [
+            pil_image.fromarray(image[..., 0] if image.ndim == 3 and image.shape[-1] == 1 else image)
+            for image in image_series
+        ]
         return self.image_classifier.classify_image(images, labels=self.labels)
 
 
