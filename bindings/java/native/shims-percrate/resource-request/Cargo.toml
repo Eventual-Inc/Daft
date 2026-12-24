@@ -1,0 +1,8 @@
+[package]
+name="nb_resource_request"
+version="0.1.0"
+edition="2021"
+[lib]
+name="nb_resource_request"
+crate-type=["cdylib"]
+[workspace]

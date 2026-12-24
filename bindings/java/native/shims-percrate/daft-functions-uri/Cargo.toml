@@ -1,0 +1,8 @@
+[package]
+name="nb_daft_functions_uri"
+version="0.1.0"
+edition="2021"
+[lib]
+name="nb_daft_functions_uri"
+crate-type=["cdylib"]
+[workspace]

@@ -1,0 +1,2 @@
+bindings/java/native/lib/*.so filter=lfs diff=lfs merge=lfs -text
+bindings/java/native/lib-percrate/*.so filter=lfs diff=lfs merge=lfs -text

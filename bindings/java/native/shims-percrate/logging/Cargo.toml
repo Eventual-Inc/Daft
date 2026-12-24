@@ -1,0 +1,8 @@
+[package]
+name="nb_logging"
+version="0.1.0"
+edition="2021"
+[lib]
+name="nb_logging"
+crate-type=["cdylib"]
+[workspace]
