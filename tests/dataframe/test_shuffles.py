@@ -641,18 +641,15 @@ def test_flight_shuffles_of_two_drivers_do_not_mix(tmp_path):
 
     daft.from_pydict({"x": [1]}).collect()  # connects this process to the cluster
     address = ray.get_runtime_context().gcs_address
-    drivers = [
-        subprocess.Popen(
-            [sys.executable, "-c", _DRIVER, str(name), address, str(tmp_path)],
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for name in range(2)
-    ]
+    drivers = {}
     try:
-        for driver in drivers:
-            _, stderr = driver.communicate(timeout=120)
-            assert driver.returncode == 0, stderr[-2000:]
+        for name in range(2):
+            log = tmp_path / f"{name}.log"  # a file never fills up, as a pipe that nobody reads yet does
+            with log.open("w") as stderr:
+                command = [sys.executable, "-c", _DRIVER, str(name), address, str(tmp_path)]
+                drivers[log] = subprocess.Popen(command, stderr=stderr)
+        for log, driver in drivers.items():
+            assert driver.wait(timeout=120) == 0, log.read_text()[-2000:]
     finally:
-        for driver in drivers:
+        for driver in drivers.values():
             driver.kill()
