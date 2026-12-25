@@ -23,9 +23,9 @@ use crate::{
     array::{DataArray, FixedSizeListArray, ListArray, StructArray},
     datatypes::{
         BinaryArray, BooleanArray, DaftArrowBackedType, DaftPrimitiveType, DataType, Field,
-        FixedSizeBinaryArray, NumericNative, Utf8Array,
+        FixedSizeBinaryArray, NumericNative, TimeUnit, Utf8Array,
     },
-    prelude::Operator,
+    prelude::{Operator, TimestampArray},
     series::Series,
 };
 
@@ -97,6 +97,41 @@ fn comparison_broadcast_info(
         (l, r) => Err(DaftError::ValueError(format!(
             "trying to compare different length arrays: {lhs_name}: {l} vs {rhs_name}: {r}"
         ))),
+    }
+}
+
+impl TimestampArray {
+    pub(crate) fn compare_mixed_units(
+        &self,
+        rhs: &Self,
+        lhs_unit: TimeUnit,
+        rhs_unit: TimeUnit,
+        op: Operator,
+    ) -> DaftResult<BooleanArray> {
+        let (len, lhs_scalar, rhs_scalar) =
+            comparison_broadcast_info(self.name(), self.len(), rhs.name(), rhs.len())?;
+
+        // Nanoseconds in i128 can represent every i64 timestamp without truncation.
+        let lhs_scale =
+            (TimeUnit::Nanoseconds.to_scale_factor() / lhs_unit.to_scale_factor()) as i128;
+        let rhs_scale =
+            (TimeUnit::Nanoseconds.to_scale_factor() / rhs_unit.to_scale_factor()) as i128;
+        let mut results = BooleanBuilder::with_capacity(len);
+        for idx in 0..len {
+            let lhs_value = self.get(if lhs_scalar { 0 } else { idx });
+            let rhs_value = rhs.get(if rhs_scalar { 0 } else { idx });
+            let result = match (lhs_value, rhs_value) {
+                (Some(lhs), Some(rhs)) => {
+                    let lhs = lhs as i128 * lhs_scale;
+                    let rhs = rhs as i128 * rhs_scale;
+                    Some(compare_op_matches_ordering(op, lhs.cmp(&rhs)))
+                }
+                (lhs, rhs) if op == Operator::EqNullSafe => Some(lhs.is_none() && rhs.is_none()),
+                _ => None,
+            };
+            results.append_option(result);
+        }
+        Ok(BooleanArray::from_builder(self.name(), results))
     }
 }
 
