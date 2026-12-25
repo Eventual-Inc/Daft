@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use common_error::DaftResult;
 use common_partitioning::PartitionRef;
 use daft_local_plan::{
@@ -16,8 +18,14 @@ use crate::{
 mod flight;
 mod ray;
 
+/// A random number for this process. Drivers that share a cluster count their queries and nodes from
+/// zero alike, and their shuffles meet in the same directories and on the same flight servers.
+static PROCESS_KEY: LazyLock<u64> = LazyLock::new(rand::random);
+
+/// An ID that no other shuffle on the cluster has. The XOR with one number for the whole process
+/// keeps the IDs of its own shuffles apart.
 fn make_shuffle_id(context: &PipelineNodeContext) -> u64 {
-    ((context.query_idx as u64) << 32) | (context.node_id as u64)
+    *PROCESS_KEY ^ (((context.query_idx as u64) << 32) | (context.node_id as u64))
 }
 
 /// A shuffle node's resolved backend: the plan-level [`ShuffleBackend`] with this
