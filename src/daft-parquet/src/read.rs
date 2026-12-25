@@ -756,6 +756,113 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_mixed_timestamp_predicates_with_and_without_parquet_statistics() -> DaftResult<()> {
+        use arrow::{
+            array::{Int64Array, RecordBatch as ArrowRecordBatch, TimestampMillisecondArray},
+            datatypes::{Field as ArrowField, Schema as ArrowSchema, TimeUnit as ArrowTimeUnit},
+        };
+        use daft_dsl::{lit, resolved_col};
+        use parquet::{
+            arrow::ArrowWriter,
+            file::properties::{EnabledStatistics, WriterProperties},
+        };
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new(
+                "ts",
+                DataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                false,
+            ),
+        ]));
+        let batch = ArrowRecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(TimestampMillisecondArray::from(vec![-2, -1, 123, 124])),
+            ],
+        )
+        .unwrap();
+        let schema = Schema::try_from(arrow_schema.as_ref())?;
+        let us = |ticks| lit(Literal::Timestamp(ticks, TimeUnit::Microseconds, None));
+        let cases = [
+            (resolved_col("ts").eq(us(123_000)), vec![2], vec![3]),
+            (resolved_col("ts").eq(us(123_001)), vec![], vec![]),
+            (
+                resolved_col("ts").gt(us(-1_001)),
+                vec![1, 2, 3],
+                vec![2, 3, 4],
+            ),
+        ];
+        let io_client = Arc::new(IOClient::new(IOConfig::default().into())?);
+        let runtime = get_io_runtime(true);
+
+        for statistics in [EnabledStatistics::Chunk, EnabledStatistics::None] {
+            let path = std::env::temp_dir().join(format!(
+                "daft-mixed-timestamp-{}.parquet",
+                fastrand::u64(..)
+            ));
+            let uri = path.to_str().unwrap();
+            let properties = WriterProperties::builder()
+                .set_statistics_enabled(statistics)
+                .build();
+            let file = std::fs::File::create_new(&path).unwrap();
+            let mut writer =
+                ArrowWriter::try_new(file, arrow_schema.clone(), Some(properties)).unwrap();
+            for offset in 0..batch.num_rows() {
+                writer.write(&batch.slice(offset, 1)).unwrap();
+                writer.flush().unwrap();
+            }
+            writer.close().unwrap();
+
+            let verify: DaftResult<()> = runtime.block_on_current_thread(async {
+                let metadata = crate::metadata::read_parquet_metadata(
+                    uri,
+                    None,
+                    io_client.clone(),
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+                assert_eq!(metadata.num_row_groups(), 4);
+                for (predicate, expected_groups, expected_ids) in &cases {
+                    let groups = crate::helpers::prune_row_groups(
+                        metadata.as_ref(),
+                        None,
+                        0,
+                        None,
+                        Some(predicate),
+                        &schema,
+                        uri,
+                    )?;
+                    if statistics == EnabledStatistics::None {
+                        assert_eq!(groups, [0, 1, 2, 3]);
+                    } else {
+                        assert_eq!(&groups, expected_groups);
+                    }
+                    let opts = ParquetReadOptions {
+                        predicate: Some(predicate.clone()),
+                        ..Default::default()
+                    };
+                    let table =
+                        read_parquet_into_recordbatch(uri, io_client.clone(), None, opts).await?;
+                    let ids = table.get_column(0).i64()?;
+                    let ids = (0..ids.len())
+                        .map(|idx| ids.get(idx).unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(&ids, expected_ids);
+                }
+                Ok(())
+            });
+            std::fs::remove_file(path).unwrap();
+            verify?;
+        }
+
+        Ok(())
+    }
+
     /// Regression test: streaming with a limit equal to the batch size should
     /// return all requested rows, not an empty stream.
     #[test]

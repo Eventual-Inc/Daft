@@ -287,6 +287,30 @@ mod test {
     }
 
     #[test]
+    fn test_mixed_timestamp_precision_keeps_exact_predicate_bounds() -> crate::Result<()> {
+        let table = RecordBatch::from_nonempty_columns(vec![
+            Series::from(Literal::Timestamp(123, TimeUnit::Milliseconds, None)).rename("positive"),
+            Series::from(Literal::Timestamp(-1, TimeUnit::Milliseconds, None)).rename("negative"),
+        ])
+        .unwrap();
+        let table_stats = TableStatistics::from_table(&table);
+        let us = |value| lit(Literal::Timestamp(value, TimeUnit::Microseconds, None));
+        let checks = [
+            (resolved_col("positive").eq(us(123_000)), TruthValue::True),
+            (resolved_col("positive").eq(us(123_001)), TruthValue::False),
+            (resolved_col("negative").gt(us(-1_001)), TruthValue::True),
+        ];
+        for (expr, expected) in checks {
+            let bound = BoundExpr::try_new(expr, &table.schema).context(DaftCoreComputeSnafu)?;
+            assert_eq!(
+                table_stats.eval_expression(&bound)?.to_truth_value(),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_not_null_literal_is_maybe() -> crate::Result<()> {
         // NOT null_lit() simulates a predicate on a column absent from a Parquet file
         // (schema evolution). The stats evaluator must conservatively return Maybe so
