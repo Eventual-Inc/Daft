@@ -409,6 +409,7 @@ def test_read_add_files_table_split_by_row_groups(local_catalog, tmp_path):
         assert daft.read_iceberg(table).sort("a").to_pydict() == {"a": list(range(1_000))}
 
 
+@pytest.mark.parametrize("partitioned", [False, True])
 @pytest.mark.parametrize(
     "predicate, expected",
     [
@@ -420,13 +421,22 @@ def test_read_add_files_table_split_by_row_groups(local_catalog, tmp_path):
         ((daft.col("i") > 1.5) & (daft.col("i") < 3), [2]),
     ],
 )
-def test_read_iceberg_filter_with_literal_of_another_type(local_catalog, predicate, expected):
-    """A literal that PyIceberg cannot convert to the column's type skips the pushdown instead of raising (#7783)."""
+def test_read_iceberg_filter_with_literal_of_another_type(local_catalog, predicate, expected, partitioned):
+    """A literal that PyIceberg cannot convert to the column's type skips the pushdown instead of raising (#7783).
+
+    On an identity partition column, the predicate reaches the scan as a partition filter alone.
+    """
     schema = Schema(
         NestedField(1, "i", LongType(), required=False),
         NestedField(2, "b", BooleanType(), required=False),
     )
-    table = local_catalog.create_table("default.literal_types", schema)
+    spec = UNPARTITIONED_PARTITION_SPEC
+    if partitioned:
+        spec = PartitionSpec(
+            PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="i"),
+            PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="b"),
+        )
+    table = local_catalog.create_table("default.literal_types", schema, partition_spec=spec)
     _write(table, i=[1, 2], b=[True, False])
 
     df = daft.read_iceberg(table).where(predicate)

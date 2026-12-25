@@ -85,7 +85,7 @@ def _skip_unbindable(
 
     PyIceberg converts a literal to its column's type only when it binds the expression, which happens
     while it plans the files. For some types it raises there, e.g. for ``int_col > 1.5``. Daft applies the
-    filter itself after the scan, so it is safe to skip the pushdown.
+    filter itself, to the rows or to the partition values of each file, so it is safe to skip the pushdown.
     """
     if expr is None:
         return None
