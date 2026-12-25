@@ -635,11 +635,21 @@ pub fn read_parquet_statistics(
 mod tests {
     use std::{ops::Deref, path::PathBuf, sync::Arc};
 
-    use arrow::datatypes::DataType;
+    use arrow::{
+        array::{Int64Array, RecordBatch as ArrowRecordBatch, TimestampMillisecondArray},
+        datatypes::{
+            DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit as ArrowTimeUnit,
+        },
+    };
     use common_error::DaftResult;
+    use daft_dsl::{lit, resolved_col};
     use daft_io::{IOClient, IOConfig};
     use futures::StreamExt;
-    use parquet::schema::types::Type as ParquetSchemaType;
+    use parquet::{
+        arrow::ArrowWriter,
+        file::properties::{EnabledStatistics, WriterProperties},
+        schema::types::Type as ParquetSchemaType,
+    };
 
     use super::*;
 
@@ -758,16 +768,6 @@ mod tests {
 
     #[test]
     fn test_mixed_timestamp_predicates_with_and_without_parquet_statistics() -> DaftResult<()> {
-        use arrow::{
-            array::{Int64Array, RecordBatch as ArrowRecordBatch, TimestampMillisecondArray},
-            datatypes::{Field as ArrowField, Schema as ArrowSchema, TimeUnit as ArrowTimeUnit},
-        };
-        use daft_dsl::{lit, resolved_col};
-        use parquet::{
-            arrow::ArrowWriter,
-            file::properties::{EnabledStatistics, WriterProperties},
-        };
-
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int64, false),
             ArrowField::new(
