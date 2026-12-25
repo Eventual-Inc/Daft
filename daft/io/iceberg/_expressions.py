@@ -65,8 +65,8 @@ def convert_row_filter(
     Related Issues:
         - https://github.com/Eventual-Inc/Daft/issues/6854
     """
-    row_filter = convert_filter(pushdowns.filters, schema)
-    par_filter = convert_partition_filter(pushdowns.partition_filters, schema)
+    row_filter = _skip_unbindable(convert_filter(pushdowns.filters, schema), schema)
+    par_filter = _skip_unbindable(convert_partition_filter(pushdowns.partition_filters, schema), schema)
     if row_filter is not None and par_filter is not None:
         return row_filter & par_filter
     elif row_filter is not None:
@@ -75,6 +75,26 @@ def convert_row_filter(
         return par_filter
     else:
         return AlwaysTrue()
+
+
+def _skip_unbindable(
+    expr: IcebergBooleanExpression | None,
+    schema: IcebergSchema,
+) -> IcebergBooleanExpression | None:
+    """Return ``expr``, or None if PyIceberg cannot bind it to ``schema``.
+
+    PyIceberg converts a literal to its column's type only when it binds the expression, which happens
+    while it plans the files. For some types it raises there, e.g. for ``int_col > 1.5``. Daft applies the
+    filter itself after the scan, so it is safe to skip the pushdown.
+    """
+    if expr is None:
+        return None
+    try:
+        bind(schema, expr, case_sensitive=True)
+    except Exception as e:
+        logger.warning("Could not bind filter to the Iceberg schema, skipping pushdown: %s", e)
+        return None
+    return expr
 
 
 def convert_partition_filter(

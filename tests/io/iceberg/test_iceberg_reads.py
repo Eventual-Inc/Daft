@@ -24,7 +24,7 @@ from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
-from pyiceberg.types import LongType, NestedField, StringType
+from pyiceberg.types import BooleanType, LongType, NestedField, StringType
 
 
 @pytest.fixture
@@ -407,3 +407,29 @@ def test_read_add_files_table_split_by_row_groups(local_catalog, tmp_path):
         enable_scan_task_split_and_merge=True, scan_tasks_min_size_bytes=0, scan_tasks_max_size_bytes=1
     ):
         assert daft.read_iceberg(table).sort("a").to_pydict() == {"a": list(range(1_000))}
+
+
+@pytest.mark.parametrize(
+    "predicate, expected",
+    [
+        (daft.col("i") > 1.5, [2]),
+        (daft.col("i") == 2.0, [2]),
+        (daft.col("i").is_in([1.0, 1.5]), [1]),
+        (daft.col("i").between(0.5, 1.5), [1]),
+        (daft.col("b") == 1, [1]),
+        ((daft.col("i") > 1.5) & (daft.col("i") < 3), [2]),
+    ],
+)
+def test_read_iceberg_filter_with_literal_of_another_type(local_catalog, predicate, expected):
+    """A literal that PyIceberg cannot convert to the column's type skips the pushdown instead of raising (#7783)."""
+    schema = Schema(
+        NestedField(1, "i", LongType(), required=False),
+        NestedField(2, "b", BooleanType(), required=False),
+    )
+    table = local_catalog.create_table("default.literal_types", schema)
+    _write(table, i=[1, 2], b=[True, False])
+
+    df = daft.read_iceberg(table).where(predicate)
+
+    assert df.to_pydict()["i"] == expected
+    assert df.count_rows() == len(expected)
