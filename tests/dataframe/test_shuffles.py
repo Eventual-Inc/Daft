@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 import random
+import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Callable
@@ -605,3 +607,49 @@ def test_high_fanout_shuffle_hints_user_to_use_flight_shuffle():
         'flight_shuffle_dirs=["/path/to/fast/ssd"])  # defaults to ["/tmp"].'
     )
     assert expected_hint in output, output
+
+
+_DRIVER = """
+import pathlib, sys, time
+
+import daft
+
+name, address, folder = int(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
+daft.set_runner_ray(address=address)
+daft.set_execution_config(shuffle_algorithm="flight_shuffle", flight_shuffle_dirs=[str(folder / "shuffle")])
+rows = 100_000
+df = daft.from_pydict({"key": list(range(rows)), "driver": [name] * rows}).into_partitions(4).collect()
+mixed = []
+for query in range(4):
+    (folder / f"{name}-{query}").touch()
+    while not (folder / f"{1 - name}-{query}").exists():  # both drivers begin each query together
+        time.sleep(0.01)
+    out = df.repartition(4, "key").to_pydict()
+    if set(out["driver"]) != {name} or len(out["key"]) != rows:
+        mixed.append(query)  # and go on, as the other driver waits for this one
+assert not mixed, f"queries {mixed} did not return this driver's rows"
+"""
+
+
+@pytest.mark.skipif(
+    get_tests_daft_runner_name() != "ray",
+    reason="flight shuffle is only used on the ray runner",
+)
+def test_flight_shuffles_of_two_drivers_do_not_mix(tmp_path):
+    """Two drivers on one cluster that share a shuffle directory each read their own rows (#7784)."""
+    import ray
+
+    daft.from_pydict({"x": [1]}).collect()  # connects this process to the cluster
+    address = ray.get_runtime_context().gcs_address
+    drivers = {}
+    try:
+        for name in range(2):
+            log = tmp_path / f"{name}.log"  # a file never fills up, as a pipe that nobody reads yet does
+            with log.open("w") as stderr:
+                command = [sys.executable, "-c", _DRIVER, str(name), address, str(tmp_path)]
+                drivers[log] = subprocess.Popen(command, stderr=stderr)
+        for log, driver in drivers.items():
+            assert driver.wait(timeout=120) == 0, log.read_text()[-2000:]
+    finally:
+        for driver in drivers.values():
+            driver.kill()
