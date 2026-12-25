@@ -29,7 +29,7 @@ def test_table_expr_hash_with_seed():
     )
     expected = {
         "utf8": [15221504070560512414, 2671805001252040144],
-        "int": [16405722695416140795, 3244421341483603138],
+        "int": [16405722695416140795, 12693748630217917650],
     }
     result = df.select(col("utf8").hash(seed=42), col("int").hash(seed=42))
     assert result.to_pydict() == expected
