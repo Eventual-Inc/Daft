@@ -1,8 +1,16 @@
-use arrow::{array::NullBufferBuilder, buffer::NullBuffer};
+use std::{cell::OnceCell, sync::Arc};
+
+use arrow::{
+    array::{NullBufferBuilder, UInt64Builder},
+    buffer::NullBuffer,
+};
 use common_error::{DaftError, DaftResult};
-use daft_core::{array::ops::arrow::comparison::build_multi_array_is_equal, prelude::*};
+use daft_core::{
+    array::ops::{GroupIndices, arrow::comparison::build_multi_array_is_equal},
+    prelude::*,
+};
 use daft_dsl::{
-    AggExpr, WindowBoundary, WindowExpr, WindowFrame,
+    AggExpr, Expr, WindowBoundary, WindowExpr, WindowFrame,
     expr::bound_expr::{BoundAggExpr, BoundExpr, BoundWindowExpr},
 };
 use daft_groupby::IntoGroups;
@@ -606,6 +614,215 @@ impl RecordBatch {
         Ok(final_result_series.rename(name))
     }
 
+    pub fn window_row_number_csr(name: &str, offsets: &[usize]) -> Series {
+        let mut numbers = Vec::with_capacity(offsets.last().copied().unwrap_or(0));
+        for &[start, end] in offsets.array_windows() {
+            numbers.extend(1..=(end - start) as u64);
+        }
+        UInt64Array::from_vec(name, numbers).into_series()
+    }
+
+    pub fn window_rank_csr(
+        name: &str,
+        order_keys: &[Series],
+        offsets: &[usize],
+        dense: bool,
+    ) -> DaftResult<Series> {
+        let equal_flags = vec![true; order_keys.len()];
+        let equal = build_multi_array_is_equal(order_keys, order_keys, &equal_flags, &equal_flags)?;
+        let mut numbers = Vec::with_capacity(offsets.last().copied().unwrap_or(0));
+        for &[start, end] in offsets.array_windows() {
+            let mut rank = 1;
+            for row in start..end {
+                if row != start && !equal(row - 1, row) {
+                    rank = if dense {
+                        rank + 1
+                    } else {
+                        (row - start + 1) as u64
+                    };
+                }
+                numbers.push(rank);
+            }
+        }
+        Ok(UInt64Array::from_vec(name, numbers).into_series())
+    }
+
+    pub fn window_agg_csr(
+        &self,
+        name: &str,
+        agg: &BoundAggExpr,
+        offsets: &[usize],
+        groups: &OnceCell<GroupIndices>,
+        row_to_group: &OnceCell<UInt64Array>,
+    ) -> DaftResult<Series> {
+        let dtype = agg.as_ref().to_field(&self.schema)?.dtype;
+        let multiple_groups = offsets.len() > 2;
+        let aggregate = if multiple_groups
+            && dtype.is_floating()
+            && matches!(
+                agg.as_ref(),
+                AggExpr::Sum(_)
+                    | AggExpr::Product(_)
+                    | AggExpr::Min(_)
+                    | AggExpr::Max(_)
+                    | AggExpr::Mean(_)
+                    | AggExpr::Stddev(..)
+                    | AggExpr::Var(..)
+                    | AggExpr::Skew(_)
+            ) {
+            // Grouped floating kernels can reassociate sums or compare NaNs differently.
+            // Keep the original partition kernels and retain only their scalar results.
+            let mut eval_error = None;
+            let aggregate = daft_core::series::from_lit::series_from_literals_iter(
+                offsets.array_windows().map(|&[start, end]| {
+                    // Finish the exact-size iterator without evaluating more partitions on error.
+                    Ok(if eval_error.is_some() {
+                        Literal::Null
+                    } else {
+                        match self
+                            .slice(start, end)
+                            .and_then(|data| data.eval_agg_expression(agg, None))
+                        {
+                            Ok(value) => value.get_lit(0),
+                            Err(error) => {
+                                eval_error = Some(error);
+                                Literal::Null
+                            }
+                        }
+                    })
+                }),
+                Some(dtype),
+            );
+            if let Some(error) = eval_error {
+                return Err(error);
+            }
+            aggregate?
+        } else {
+            let groups = multiple_groups.then(|| {
+                groups.get_or_init(|| {
+                    offsets
+                        .array_windows()
+                        .map(|&[start, end]| (start as u64..end as u64).collect())
+                        .collect()
+                })
+            });
+            self.eval_agg_expression(agg, groups)?
+        };
+        let result = if aggregate.len() == 1 {
+            aggregate.broadcast(self.len())?
+        } else {
+            aggregate.take(row_to_group.get_or_init(|| {
+                UInt64Array::from_values(
+                    "row_to_group",
+                    offsets
+                        .array_windows()
+                        .enumerate()
+                        .flat_map(|(group, &[start, end])| {
+                            std::iter::repeat_n(group as u64, end - start)
+                        }),
+                )
+            }))?
+        };
+        Ok(result.rename(name))
+    }
+
+    pub fn window_offset_csr(
+        &self,
+        name: &str,
+        expr: &BoundExpr,
+        offset: isize,
+        default: Option<&BoundExpr>,
+        offsets: &[usize],
+    ) -> DaftResult<Series> {
+        let expr_col = self.eval_expression(expr)?;
+        let expr_col = if expr_col.len() == self.len() {
+            expr_col
+        } else {
+            expr_col.broadcast(self.len())?
+        };
+        if offset == 0 || self.is_empty() {
+            return Ok(expr_col.rename(name));
+        }
+
+        let mut indices = UInt64Builder::with_capacity(self.len());
+        for &[start, end] in offsets.array_windows() {
+            for row in start..end {
+                indices.append_option(
+                    row.checked_add_signed(offset)
+                        .filter(|source| (start..end).contains(source))
+                        .map(|source| source as u64),
+                );
+            }
+        }
+        let indices = UInt64Array::from_arrow(
+            Field::new("source_index", DataType::UInt64),
+            Arc::new(indices.finish()),
+        )?;
+        let missing = indices.null_count();
+        let defaults = default
+            .filter(|_| missing > 0)
+            .map(|default| {
+                if missing == self.len() || matches!(default.as_ref(), Expr::Literal(_)) {
+                    self.eval_expression(default)
+                } else {
+                    let missing_rows = indices.clone().into_series().is_null()?;
+                    self.mask_filter(&missing_rows)?.eval_expression(default)
+                }
+            })
+            .transpose()?;
+        let Some(defaults) = defaults.filter(|values| values.data_type() != &DataType::Null) else {
+            let shifted = expr_col.take(&indices)?;
+            // Struct take propagates null indices to the parent when source validity exists.
+            let shifted = if missing > 0
+                && shifted.nulls().is_none()
+                && matches!(expr_col.data_type().to_physical(), DataType::Struct(_))
+            {
+                shifted.with_nulls(indices.nulls().cloned())?
+            } else {
+                shifted
+            };
+            return Ok(shifted.rename(name));
+        };
+
+        let defaults = if defaults.data_type() == expr_col.data_type() {
+            defaults
+        } else {
+            defaults.cast(expr_col.data_type())?
+        };
+        let defaults = if defaults.len() == missing || defaults.len() == 1 {
+            defaults
+        } else {
+            defaults.broadcast(missing)?
+        };
+        if missing == self.len() {
+            let defaults = if defaults.len() == missing {
+                defaults
+            } else {
+                defaults.broadcast(missing)?
+            };
+            return Ok(defaults.rename(name));
+        }
+
+        // Use the same concat kernel as the original offset path, including extensions
+        // with nested Arrow storage. Only missing indices select from the defaults.
+        let source = Series::concat(&[&expr_col, &defaults])?;
+        drop(expr_col);
+        let default_stride = u64::from(defaults.len() != 1);
+        drop(defaults);
+        let mut next_default = self.len() as u64;
+        let indices = UInt64Array::from_values(
+            "source_or_default",
+            indices.into_iter().map(|index| {
+                index.unwrap_or_else(|| {
+                    let index = next_default;
+                    next_default += default_stride;
+                    index
+                })
+            }),
+        );
+        Ok(source.take(&indices)?.rename(name))
+    }
+
     pub fn window_row_number_col(&self, name: &str) -> DaftResult<Series> {
         let row_numbers: Vec<u64> = (1..=self.len() as u64).collect();
         Ok(UInt64Array::from_vec(name, row_numbers).into_series())
@@ -746,5 +963,102 @@ impl RecordBatch {
         };
 
         Ok(result_col.rename(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use daft_dsl::unresolved_col;
+
+    use super::*;
+
+    #[test]
+    fn csr_offset_matches_each_partition_at_signed_bounds() -> DaftResult<()> {
+        let batch = RecordBatch::from_nonempty_columns(vec![
+            Int64Array::from_iter(
+                Field::new("x", DataType::Int64),
+                [Some(10), None, Some(30), Some(40)].into_iter(),
+            )
+            .into_series(),
+            Int64Array::from_slice("d", &[1, 2, 3, 4]).into_series(),
+        ])?;
+        let offsets = [0, 3, 4];
+        let input = BoundExpr::try_new(unresolved_col("x"), &batch.schema)?;
+        let default = BoundExpr::try_new(unresolved_col("d"), &batch.schema)?;
+        for shift in [isize::MIN, -1, 0, 1, isize::MAX] {
+            for default in [None, Some(&default)] {
+                let expected = offsets
+                    .array_windows()
+                    .map(|&[start, end]| {
+                        batch.slice(start, end)?.window_offset_col(
+                            "out",
+                            input.clone(),
+                            shift,
+                            default.cloned(),
+                        )
+                    })
+                    .collect::<DaftResult<Vec<_>>>()?;
+                let expected = Series::concat(&expected.iter().collect::<Vec<_>>())?;
+                let actual = batch.window_offset_csr("out", &input, shift, default, &offsets)?;
+                assert!(actual.i64()?.into_iter().eq(expected.i64()?));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn csr_aggregate_preserves_float_partition_kernel() -> DaftResult<()> {
+        let values = vec![1.0, f64::NAN, 3.0, -0.0, 0.0, 1e30, 1.0, -1e30, 1.0];
+        let batch = RecordBatch::from_nonempty_columns(vec![
+            Float64Array::from_vec("x", values).into_series(),
+        ])?;
+        let offsets = [0, 3, 5, 9];
+        let groups = OnceCell::new();
+        let row_to_group = OnceCell::new();
+        for agg in [
+            AggExpr::Min(unresolved_col("x")),
+            AggExpr::Max(unresolved_col("x")),
+            AggExpr::Sum(unresolved_col("x")),
+        ] {
+            let agg = BoundAggExpr::try_new(agg, &batch.schema)?;
+            let actual = batch.window_agg_csr("out", &agg, &offsets, &groups, &row_to_group)?;
+            for &[start, end] in offsets.array_windows() {
+                let expected = batch.slice(start, end)?.eval_agg_expression(&agg, None)?;
+                for index in start..end {
+                    assert_eq!(
+                        actual.f64()?.get(index).map(f64::to_bits),
+                        expected.f64()?.get(0).map(f64::to_bits)
+                    );
+                }
+            }
+        }
+        assert!(groups.get().is_none());
+        assert!(row_to_group.get().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn csr_float_aggregate_preserves_partition_error() -> DaftResult<()> {
+        let batch = RecordBatch::from_nonempty_columns(vec![
+            FixedSizeBinaryArray::from_iter("x", [Some(b"1"), Some(b"2")].into_iter(), 1)
+                .into_series(),
+        ])?;
+        let agg = BoundAggExpr::try_new(
+            AggExpr::Sum(unresolved_col("x").cast(&DataType::Float64)),
+            &batch.schema,
+        )?;
+        let expected = batch
+            .slice(0, 1)?
+            .eval_agg_expression(&agg, None)
+            .unwrap_err();
+        let actual = batch
+            .window_agg_csr("out", &agg, &[0, 1, 2], &OnceCell::new(), &OnceCell::new())
+            .unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&actual),
+            std::mem::discriminant(&expected)
+        );
+        assert_eq!(actual.to_string(), expected.to_string());
+        Ok(())
     }
 }

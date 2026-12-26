@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::{cell::OnceCell, sync::Arc};
 
 use common_error::{DaftError, DaftResult};
 use common_metrics::ops::NodeType;
-use daft_core::prelude::*;
+use daft_core::{array::ops::GroupIndices, prelude::*};
 use daft_dsl::{
-    Expr, WindowExpr,
-    expr::bound_expr::{BoundExpr, BoundWindowExpr},
+    WindowExpr,
+    expr::bound_expr::{BoundAggExpr, BoundExpr, BoundWindowExpr},
 };
 use daft_micropartition::MicroPartition;
 use daft_recordbatch::RecordBatch;
@@ -16,9 +16,7 @@ use super::{
     blocking_sink::{
         BlockingSink, BlockingSinkFinalizeResult, BlockingSinkOutput, BlockingSinkSinkResult,
     },
-    window_base::{
-        WindowBaseState, WindowSinkParams, partition_into_groups, sort_and_materialize_groups,
-    },
+    window_base::{CsrPartitions, WindowBaseState, WindowSinkParams, partition_and_sort_csr},
 };
 use crate::{
     ExecutionTaskSpawner,
@@ -33,6 +31,81 @@ struct WindowPartitionAndOrderByParams {
     descending: Vec<bool>,
     nulls_first: Vec<bool>,
     original_schema: SchemaRef,
+}
+
+impl WindowPartitionAndOrderByParams {
+    fn finish_bucket(
+        &self,
+        batches: Vec<RecordBatch>,
+        needs_rank: bool,
+    ) -> DaftResult<RecordBatch> {
+        if self.partition_by.is_empty() {
+            return Err(DaftError::ValueError(
+                "Partition by cannot be empty for window functions".into(),
+            ));
+        }
+
+        let CsrPartitions {
+            data,
+            rank_keys,
+            offsets,
+        } = partition_and_sort_csr(
+            batches,
+            &self.partition_by,
+            &self.order_by,
+            &self.descending,
+            &self.nulls_first,
+            needs_rank,
+        )?;
+        if data.is_empty() {
+            return Ok(RecordBatch::empty(Some(self.original_schema.clone())));
+        }
+
+        let groups = OnceCell::<GroupIndices>::new();
+        let row_to_group = OnceCell::<UInt64Array>::new();
+        let mut new_cols = Vec::with_capacity(self.window_exprs.len());
+        for (expr, name) in self.window_exprs.iter().zip(&self.aliases) {
+            let column = match expr.as_ref() {
+                WindowExpr::Agg(agg) => data.window_agg_csr(
+                    name,
+                    &BoundAggExpr::new_unchecked(agg.clone()),
+                    &offsets,
+                    &groups,
+                    &row_to_group,
+                ),
+                WindowExpr::RowNumber => Ok(RecordBatch::window_row_number_csr(name, &offsets)),
+                WindowExpr::Rank | WindowExpr::DenseRank => RecordBatch::window_rank_csr(
+                    name,
+                    &rank_keys,
+                    &offsets,
+                    matches!(expr.as_ref(), WindowExpr::DenseRank),
+                ),
+                WindowExpr::Offset {
+                    input,
+                    offset,
+                    default,
+                } => data.window_offset_csr(
+                    name,
+                    &BoundExpr::new_unchecked(input.clone()),
+                    *offset,
+                    default.clone().map(BoundExpr::new_unchecked).as_ref(),
+                    &offsets,
+                ),
+                WindowExpr::FirstValue(_, _) | WindowExpr::LastValue(_, _) => {
+                    unreachable!(
+                        "first_value/last_value require a frame and cannot appear in a partition+order_by-only window"
+                    )
+                }
+            }?;
+            new_cols.push(column);
+        }
+
+        if new_cols.is_empty() {
+            Ok(data)
+        } else {
+            data.union(&RecordBatch::from_nonempty_columns(new_cols)?)
+        }
+    }
 }
 
 impl WindowSinkParams for WindowPartitionAndOrderByParams {
@@ -113,6 +186,10 @@ impl BlockingSink for WindowPartitionAndOrderBySink {
     ) -> BlockingSinkFinalizeResult {
         let params = self.window_partition_and_order_by_params.clone();
         let num_partitions = self.num_partitions();
+        let needs_rank = params
+            .window_exprs
+            .iter()
+            .any(|expr| matches!(expr.as_ref(), WindowExpr::Rank | WindowExpr::DenseRank));
 
         spawner
             .spawn(
@@ -125,15 +202,11 @@ impl BlockingSink for WindowPartitionAndOrderBySink {
                     let mut per_partition_tasks = tokio::task::JoinSet::new();
 
                     for _partition_idx in 0..num_partitions {
-                        let per_partition_state = state_iters.iter_mut().map(|state| {
-                            state
-                                .next()
-                                .expect("WindowBaseState should have SinglePartitionWindowState")
-                        });
-
-                        let all_partitions: Vec<RecordBatch> = per_partition_state
-                            .flatten()
+                        let all_partitions: Vec<RecordBatch> = state_iters
+                            .iter_mut()
+                            .filter_map(|state| state.next().flatten())
                             .flat_map(|state| state.partitions)
+                            .filter(|batch| !batch.is_empty())
                             .collect();
 
                         if all_partitions.is_empty() {
@@ -141,93 +214,8 @@ impl BlockingSink for WindowPartitionAndOrderBySink {
                         }
 
                         let params = params.clone();
-
-                        if params.partition_by.is_empty() {
-                            return Err(DaftError::ValueError(
-                                "Partition by cannot be empty for window functions".into(),
-                            ));
-                        }
-
-                        per_partition_tasks.spawn(async move {
-                            let groups =
-                                partition_into_groups(&all_partitions, &params.partition_by)?;
-                            let full_data = {
-                                let batches = all_partitions;
-                                RecordBatch::concat(&batches)?
-                            };
-                            let partitions = sort_and_materialize_groups(
-                                groups,
-                                full_data,
-                                &params.order_by,
-                                &params.descending,
-                                &params.nulls_first,
-                            )?;
-
-                            if partitions.is_empty() {
-                                return Ok(RecordBatch::empty(Some(
-                                    params.original_schema.clone(),
-                                )));
-                            }
-
-                            let grouped_results: Vec<RecordBatch> = partitions
-                                .into_iter()
-                                .map(|partition| -> DaftResult<RecordBatch> {
-                                    let new_cols: Vec<Series> = params
-                                        .window_exprs
-                                        .iter()
-                                        .zip(params.aliases.iter())
-                                        .map(|(window_expr, name)| -> DaftResult<Series> {
-                                            match window_expr.as_ref() {
-                                                WindowExpr::Agg(agg_expr) => {
-                                                    let agg = partition.eval_expression(
-                                                        &BoundExpr::new_unchecked(Arc::new(
-                                                            Expr::Agg(agg_expr.clone()),
-                                                        )),
-                                                    )?;
-                                                    Ok(agg.broadcast(partition.len())?.rename(name))
-                                                }
-                                                WindowExpr::RowNumber => {
-                                                    partition.window_row_number_col(name)
-                                                }
-                                                WindowExpr::Rank => partition.window_rank_col(
-                                                    name,
-                                                    &params.order_by,
-                                                    false,
-                                                ),
-                                                WindowExpr::DenseRank => partition.window_rank_col(
-                                                    name,
-                                                    &params.order_by,
-                                                    true,
-                                                ),
-                                                WindowExpr::Offset {
-                                                    input,
-                                                    offset,
-                                                    default,
-                                                } => partition.window_offset_col(
-                                                    name,
-                                                    BoundExpr::new_unchecked(input.clone()),
-                                                    *offset,
-                                                    default.clone().map(BoundExpr::new_unchecked),
-                                                ),
-                                                WindowExpr::FirstValue(_, _)
-                                                | WindowExpr::LastValue(_, _) => {
-                                                    unreachable!("first_value/last_value require a frame and cannot appear in a partition+order_by-only window")
-                                                }
-                                            }
-                                        })
-                                        .collect::<DaftResult<_>>()?;
-
-                                    if new_cols.is_empty() {
-                                        Ok(partition)
-                                    } else {
-                                        partition
-                                            .union(&RecordBatch::from_nonempty_columns(new_cols)?)
-                                    }
-                                })
-                                .collect::<DaftResult<_>>()?;
-
-                            RecordBatch::concat(&grouped_results)
-                        });
+                        per_partition_tasks
+                            .spawn(async move { params.finish_bucket(all_partitions, needs_rank) });
                     }
 
                     let results = per_partition_tasks
