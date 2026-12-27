@@ -79,6 +79,8 @@ class FileWriterBase(ABC):
             self.dir_path = f"{self.resolved_path}"
 
         self.full_path = f"{self.dir_path}/{self.file_name}"
+        # `full_path` is what `self.fs` takes. Readers need the scheme as well for remote storage.
+        self.uri = self.full_path if is_local_fs else f"{self.protocol}://{self.full_path}"
         if is_local_fs:
             self.fs.create_dir(self.dir_path, recursive=True)
 
@@ -181,7 +183,7 @@ class ParquetFileWriter(FileWriterBase):
 
     def close(self) -> RecordBatch:
         self.is_closed = True
-        metadata: dict[str, Series] = {"path": Series.from_pylist([self.full_path])}
+        metadata: dict[str, Series] = {"path": Series.from_pylist([self.uri])}
         if self.partition_values is not None:
             for column in self.partition_values.columns():
                 metadata[column.name()] = column
@@ -313,7 +315,7 @@ class CSVFileWriter(FileWriterBase):
 
     def close(self) -> RecordBatch:
         self.is_closed = True
-        metadata: dict[str, Series] = {"path": Series.from_pylist([self.full_path])}
+        metadata: dict[str, Series] = {"path": Series.from_pylist([self.uri])}
         if self.partition_values is not None:
             for column in self.partition_values.columns():
                 metadata[column.name()] = column

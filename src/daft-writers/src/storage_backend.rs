@@ -20,6 +20,11 @@ pub(crate) trait StorageBackend: Send + Sync + 'static {
     /// and the writer will flush the buffer to destination storage.
     async fn create_writer(&mut self, filename: &Path) -> DaftResult<Self::Writer>;
 
+    /// The address of a file written by this backend, in the form that readers take.
+    fn uri(&self, filename: &Path) -> String {
+        filename.to_string_lossy().into_owned()
+    }
+
     /// Finalize the write operation (close file, flush buffer and await upload to object storage, etc).
     async fn finalize(&mut self) -> DaftResult<()>;
 }
@@ -89,13 +94,16 @@ impl ObjectStorageBackend {
 impl StorageBackend for ObjectStorageBackend {
     type Writer = SharedMultiPartBuffer;
 
+    fn uri(&self, filename: &Path) -> String {
+        format!("{}://{}", self.scheme, filename.to_string_lossy())
+    }
+
     async fn create_writer(&mut self, filename: &Path) -> DaftResult<Self::Writer> {
-        let filename = filename.to_string_lossy().to_string();
+        let uri = self.uri(filename);
 
         let io_config = Arc::new(self.io_config.clone());
         let io_client = get_io_client(true, io_config)?;
 
-        let uri = format!("{}://{}", self.scheme, filename);
         let mut writer = match io_client
             .get_source(&uri)
             .await?

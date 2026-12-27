@@ -118,7 +118,7 @@ fn build_local_file_path(
     Ok(dir.join(filename))
 }
 
-/// Helper function to build the path to an object url. The pattern of object url is `{bucket}/{key}`. TODO consider include the scheme in the return value
+/// Helper function to build the path to an object url. The pattern of object url is `{bucket}/{key}`; the storage backend adds the scheme.
 fn build_object_path(
     root_dir: &str,
     partition_path: PathBuf,

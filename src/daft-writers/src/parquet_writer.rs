@@ -441,7 +441,7 @@ impl<B: StorageBackend> AsyncFileWriter for ParquetWriter<B> {
         let filename_series = Series::from_arrow(
             Arc::new(field.clone()),
             Arc::new(arrow_array::LargeStringArray::from_iter_values(
-                std::iter::once(&self.filename.to_string_lossy()),
+                std::iter::once(self.storage_backend.uri(&self.filename)),
             )),
         )?;
         let record_batch =
