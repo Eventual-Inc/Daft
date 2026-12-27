@@ -1,7 +1,12 @@
-use std::{any::TypeId, collections::HashSet, sync::Arc};
+use std::{
+    any::TypeId,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use common_error::DaftResult;
 use common_treenode::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
+use daft_core::prelude::Schema;
 use daft_dsl::{
     Column, Expr, ExprRef, ResolvedColumn,
     functions::{BuiltinScalarFn, scalar::ScalarFn},
@@ -363,6 +368,14 @@ impl TreeNodeRewriter for TruncateAnyUDFChildren {
     }
 }
 
+/// A name for a column that the rule adds, which no column of the projection's input has.
+fn internal_name(mut name: String, input_schema: &Schema) -> String {
+    while !input_schema.get_fields_with_name(&name).is_empty() {
+        name.push('_');
+    }
+    name
+}
+
 fn is_list_eval_type(type_id: TypeId) -> bool {
     type_id == TypeId::of::<ListMap>() || type_id == TypeId::of::<ListFilter>()
 }
@@ -546,6 +559,35 @@ fn recursive_optimize_project(
         .into_iter()
         .partition(|expr| exists_skip_list_eval(expr, is_udf));
 
+    // A UDF reads its arguments from the stage below it. A stage that wrote its output over a
+    // column that a UDF further up still reads would hand that UDF the new values, so such an
+    // output keeps an internal name until the final projection.
+    let input_schema = projection.input.schema();
+    let mut internal_names = HashMap::new();
+    let mut rename_if_read_above = |expr: &ExprRef, udfs_above: &[ExprRef]| {
+        let name = expr.name();
+        let hides_udf_input = expr.input_mapping().as_deref() != Some(name)
+            && udfs_above
+                .iter()
+                .any(|udf| get_required_columns(udf).iter().any(|c| c == name));
+        if !hides_udf_input {
+            return expr.clone();
+        }
+        let base = format!("__SplitUDFs_{}-{}__", recursive_count, internal_names.len());
+        let new_name = internal_name(base, &input_schema);
+        internal_names.insert(name.to_string(), new_name.clone());
+        expr.alias(new_name)
+    };
+    let stateless_stages: Vec<ExprRef> = stateless_stages
+        .iter()
+        .map(|expr| rename_if_read_above(expr, &udf_stages))
+        .collect();
+    let udf_stages: Vec<ExprRef> = udf_stages
+        .iter()
+        .enumerate()
+        .map(|(i, expr)| rename_if_read_above(expr, &udf_stages[i + 1..]))
+        .collect();
+
     // Build the new stateless Project: [...all columns that came before it, ...stateless_projections]
     let passthrough_columns = {
         let stateless_stages_names: HashSet<String> = stateless_stages
@@ -597,7 +639,10 @@ fn recursive_optimize_project(
         projection
             .projection
             .iter()
-            .map(|e| resolved_col(e.name()))
+            .map(|e| match internal_names.get(e.name()) {
+                Some(new_name) => resolved_col(new_name.as_str()).alias(e.name()),
+                None => resolved_col(e.name()),
+            })
             .collect(),
     )?)
     .arced();
@@ -1153,6 +1198,143 @@ Project: col(a), col(c)
                   File schema = a#Int64
                   Partitioning keys = []
                   Output schema = a#Int64
+        "},
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_udf_input_overwritten_by_stateless_expr() -> DaftResult<()> {
+        let scan_op = dummy_scan_operator(vec![Field::new("a", DataType::Int64)]);
+        let project_plan = dummy_scan_node(scan_op)
+            .select(vec![
+                create_actor_pool_udf(vec![resolved_col("a")]).alias("b"),
+                resolved_col("a").add(lit(1)).alias("a"),
+            ])?
+            .build();
+
+        assert_optimized_plan_eq(
+            project_plan,
+            indoc! {"
+        Project: col(b), col(__SplitUDFs_0-0__) as a
+          UDF foo:
+          Expr = foo(col(a)) as b
+          Passthrough Columns = col(a), col(__SplitUDFs_0-0__)
+          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Resource request = { num_cpus = 8, num_gpus = 1 }
+            Project: col(a), col(a) + lit(1) as __SplitUDFs_0-0__
+              DummyScanOperator
+              File schema = a#Int64
+              Partitioning keys = []
+              Output schema = a#Int64
+        "},
+        )?;
+        Ok(())
+    }
+
+    /// Writing over a column that no UDF further up reads needs no internal name.
+    #[test]
+    fn test_overwritten_column_that_no_later_udf_reads() -> DaftResult<()> {
+        let scan_op = dummy_scan_operator(vec![
+            Field::new("a", DataType::Int64),
+            Field::new("b", DataType::Int64),
+        ]);
+        let project_plan = dummy_scan_node(scan_op)
+            .select(vec![
+                create_actor_pool_udf(vec![resolved_col("a")]).alias("a"),
+                resolved_col("b").add(lit(1)).alias("b"),
+            ])?
+            .build();
+
+        assert_optimized_plan_eq(
+            project_plan,
+            indoc! {"
+        Project: col(a), col(b)
+          UDF foo:
+          Expr = foo(col(a)) as a
+          Passthrough Columns = col(b)
+          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Resource request = { num_cpus = 8, num_gpus = 1 }
+            Project: col(a), col(b) + lit(1) as b
+              DummyScanOperator
+              File schema = a#Int64, b#Int64
+              Partitioning keys = []
+              Output schema = a#Int64, b#Int64
+        "},
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_udf_input_overwritten_by_earlier_udf() -> DaftResult<()> {
+        let scan_op = dummy_scan_operator(vec![
+            Field::new("a", DataType::Utf8),
+            Field::new("b", DataType::Utf8),
+        ]);
+        let project_plan = dummy_scan_node(scan_op)
+            .select(vec![
+                create_actor_pool_udf(vec![resolved_col("b")]).alias("a"),
+                create_actor_pool_udf(vec![resolved_col("a")]).alias("c"),
+            ])?
+            .build();
+
+        assert_optimized_plan_eq(
+            project_plan,
+            indoc! {"
+        Project: col(__SplitUDFs_0-0__) as a, col(c)
+          UDF foo:
+          Expr = foo(col(a)) as c
+          Passthrough Columns = col(a), col(b), col(__SplitUDFs_0-0__)
+          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Resource request = { num_cpus = 8, num_gpus = 1 }
+            UDF foo:
+            Expr = foo(col(b)) as __SplitUDFs_0-0__
+            Passthrough Columns = col(a), col(b)
+            Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+            Resource request = { num_cpus = 8, num_gpus = 1 }
+              Project: col(a), col(b)
+                DummyScanOperator
+                File schema = a#Utf8, b#Utf8
+                Partitioning keys = []
+                Output schema = a#Utf8, b#Utf8
+        "},
+        )?;
+        Ok(())
+    }
+
+    /// Only the output that hides a later UDF's input gets an internal name.
+    #[test]
+    fn test_udfs_that_swap_two_columns() -> DaftResult<()> {
+        let scan_op = dummy_scan_operator(vec![
+            Field::new("a", DataType::Utf8),
+            Field::new("b", DataType::Utf8),
+        ]);
+        let project_plan = dummy_scan_node(scan_op)
+            .select(vec![
+                create_actor_pool_udf(vec![resolved_col("a")]).alias("b"),
+                create_actor_pool_udf(vec![resolved_col("b")]).alias("a"),
+            ])?
+            .build();
+
+        assert_optimized_plan_eq(
+            project_plan,
+            indoc! {"
+        Project: col(__SplitUDFs_0-0__) as b, col(a)
+          UDF foo:
+          Expr = foo(col(b)) as a
+          Passthrough Columns = col(b), col(__SplitUDFs_0-0__)
+          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Resource request = { num_cpus = 8, num_gpus = 1 }
+            UDF foo:
+            Expr = foo(col(a)) as __SplitUDFs_0-0__
+            Passthrough Columns = col(a), col(b)
+            Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+            Resource request = { num_cpus = 8, num_gpus = 1 }
+              Project: col(a), col(b)
+                DummyScanOperator
+                File schema = a#Utf8, b#Utf8
+                Partitioning keys = []
+                Output schema = a#Utf8, b#Utf8
         "},
         )?;
         Ok(())
