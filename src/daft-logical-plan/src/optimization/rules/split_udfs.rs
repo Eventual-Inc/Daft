@@ -6,7 +6,7 @@ use std::{
 
 use common_error::DaftResult;
 use common_treenode::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
-use daft_core::prelude::Schema;
+use daft_core::prelude::{Schema, SchemaRef};
 use daft_dsl::{
     Column, Expr, ExprRef, ResolvedColumn,
     functions::{BuiltinScalarFn, scalar::ScalarFn},
@@ -206,14 +206,16 @@ struct TruncateRootUDF {
     pub(crate) new_children: Vec<ExprRef>,
     stage_idx: usize,
     expr_idx: usize,
+    input_schema: SchemaRef,
 }
 
 impl TruncateRootUDF {
-    fn new(stage_idx: usize, expr_idx: usize) -> Self {
+    fn new(stage_idx: usize, expr_idx: usize, input_schema: SchemaRef) -> Self {
         Self {
             new_children: Vec::new(),
             stage_idx,
             expr_idx,
+            input_schema,
         }
     }
 }
@@ -224,15 +226,20 @@ struct TruncateAnyUDFChildren {
     pub(crate) new_children: Vec<ExprRef>,
     stage_idx: usize,
     expr_idx: usize,
+    input_schema: SchemaRef,
+    // Counted over the whole expression: calls under different parents need different names.
+    num_truncated: usize,
     is_list_eval: bool,
 }
 
 impl TruncateAnyUDFChildren {
-    fn new(stage_idx: usize, expr_idx: usize) -> Self {
+    fn new(stage_idx: usize, expr_idx: usize, input_schema: SchemaRef) -> Self {
         Self {
             new_children: Vec::new(),
             stage_idx,
             expr_idx,
+            input_schema,
+            num_truncated: 0,
             is_list_eval: false,
         }
     }
@@ -275,10 +282,11 @@ impl TreeNodeRewriter for TruncateRootUDF {
                 let new_inputs = inputs.iter().map(|e| {
                     if requires_computation(e.as_ref()) {
                         // Give the new child a deterministic name
-                        let intermediate_expr_name = format!(
+                        let base = format!(
                             "__TruncateRootUDF_{}-{}-{}__",
                             self.stage_idx, self.expr_idx, monotonically_increasing_expr_identifier
                         );
+                        let intermediate_expr_name = internal_name(base, &self.input_schema);
                         monotonically_increasing_expr_identifier += 1;
 
                         self.new_children
@@ -342,15 +350,15 @@ impl TreeNodeRewriter for TruncateAnyUDFChildren {
                     return Ok(common_treenode::Transformed::no(node));
                 }
 
-                let mut monotonically_increasing_expr_identifier = 0;
                 let inputs = expr.children();
                 let new_inputs = inputs.iter().map(|e| {
                     if is_udf(e) {
-                        let intermediate_expr_name = format!(
+                        let base = format!(
                             "__TruncateAnyUDFChildren_{}-{}-{}__",
-                            self.stage_idx, self.expr_idx, monotonically_increasing_expr_identifier
+                            self.stage_idx, self.expr_idx, self.num_truncated
                         );
-                        monotonically_increasing_expr_identifier += 1;
+                        let intermediate_expr_name = internal_name(base, &self.input_schema);
+                        self.num_truncated += 1;
 
                         self.new_children
                             .push(e.clone().alias(intermediate_expr_name.as_str()));
@@ -407,6 +415,7 @@ fn exists_skip_list_eval<F: FnMut(&ExprRef) -> bool>(expr: &ExprRef, mut f: F) -
 fn split_projection(
     projection: &[ExprRef],
     stage_idx: usize,
+    input_schema: &SchemaRef,
 ) -> DaftResult<(Vec<ExprRef>, Vec<ExprRef>)> {
     let mut truncated_exprs = Vec::new();
     let (mut new_children_seen, mut new_children): (HashSet<String>, Vec<ExprRef>) =
@@ -429,7 +438,7 @@ fn split_projection(
     for (expr_idx, expr) in projection.iter().enumerate() {
         // Run the TruncateRootUDF TreeNodeRewriter
         if is_udf_and_should_truncate_children(expr) {
-            let mut rewriter = TruncateRootUDF::new(stage_idx, expr_idx);
+            let mut rewriter = TruncateRootUDF::new(stage_idx, expr_idx, input_schema.clone());
             let rewritten_root = expr.clone().rewrite(&mut rewriter)?.data;
             truncated_exprs.push(rewritten_root);
             for new_child in rewriter.new_children {
@@ -441,7 +450,8 @@ fn split_projection(
 
         // Run the TruncateAnyUDFChildren TreeNodeRewriter
         } else if expr.exists(is_udf) {
-            let mut rewriter = TruncateAnyUDFChildren::new(stage_idx, expr_idx);
+            let mut rewriter =
+                TruncateAnyUDFChildren::new(stage_idx, expr_idx, input_schema.clone());
             let rewritten_root = expr.clone().rewrite(&mut rewriter)?.data;
             truncated_exprs.push(rewritten_root);
             for new_child in rewriter.new_children {
@@ -523,8 +533,12 @@ fn recursive_optimize_project(
     // Split the Projection into:
     // * remaining: remaining parts of the Project to recurse on
     // * truncated_exprs: current parts of the Project to split into (Project -> U
-    let (truncated_exprs, remaining): (Vec<ExprRef>, Vec<ExprRef>) =
-        split_projection(projection.projection.as_slice(), recursive_count)?;
+    let input_schema = projection.input.schema();
+    let (truncated_exprs, remaining): (Vec<ExprRef>, Vec<ExprRef>) = split_projection(
+        projection.projection.as_slice(),
+        recursive_count,
+        &input_schema,
+    )?;
 
     log::debug!(
         "Truncated Exprs: {}",
@@ -562,7 +576,6 @@ fn recursive_optimize_project(
     // A UDF reads its arguments from the stage below it. A stage that wrote its output over a
     // column that a UDF further up still reads would hand that UDF the new values, so such an
     // output keeps an internal name until the final projection.
-    let input_schema = projection.input.schema();
     let mut internal_names = HashMap::new();
     let mut rename_if_read_above = |expr: &ExprRef, udfs_above: &[ExprRef]| {
         let name = expr.name();
@@ -1335,6 +1348,79 @@ Project: col(a), col(c)
                 File schema = a#Utf8, b#Utf8
                 Partitioning keys = []
                 Output schema = a#Utf8, b#Utf8
+        "},
+        )?;
+        Ok(())
+    }
+
+    /// Two calls of one expression under different parents each need a name of their own.
+    #[test]
+    fn test_udfs_under_different_parents() -> DaftResult<()> {
+        let scan_op = dummy_scan_operator(vec![
+            Field::new("a", DataType::Utf8),
+            Field::new("b", DataType::Utf8),
+        ]);
+        let expr = create_actor_pool_udf(vec![resolved_col("a")])
+            .add(lit("x"))
+            .add(create_actor_pool_udf(vec![resolved_col("b")]));
+        let project_plan = dummy_scan_node(scan_op)
+            .select(vec![expr.alias("c")])?
+            .build();
+
+        assert_optimized_plan_eq(
+            project_plan,
+            indoc! {"
+        Project: col(c)
+          Project: col(__TruncateAnyUDFChildren_0-0-0__), col(__TruncateAnyUDFChildren_0-0-1__), [col(__TruncateAnyUDFChildren_0-0-1__) + lit(\"x\")] + col(__TruncateAnyUDFChildren_0-0-0__) as c
+            Project: col(__TruncateAnyUDFChildren_0-0-0__), col(__TruncateAnyUDFChildren_0-0-1__)
+              UDF foo:
+              Expr = foo(col(a)) as __TruncateAnyUDFChildren_0-0-1__
+              Passthrough Columns = col(a), col(b), col(__TruncateAnyUDFChildren_0-0-0__)
+              Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+              Resource request = { num_cpus = 8, num_gpus = 1 }
+                UDF foo:
+                Expr = foo(col(b)) as __TruncateAnyUDFChildren_0-0-0__
+                Passthrough Columns = col(a), col(b)
+                Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+                Resource request = { num_cpus = 8, num_gpus = 1 }
+                  Project: col(a), col(b)
+                    DummyScanOperator
+                    File schema = a#Utf8, b#Utf8
+                    Partitioning keys = []
+                    Output schema = a#Utf8, b#Utf8
+        "},
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_input_column_with_an_internal_name() -> DaftResult<()> {
+        let scan_op = dummy_scan_operator(vec![
+            Field::new("a", DataType::Utf8),
+            Field::new("__TruncateRootUDF_0-0-0__", DataType::Utf8),
+        ]);
+        let project_plan = dummy_scan_node(scan_op)
+            .select(vec![
+                create_actor_pool_udf(vec![resolved_col("a").add(lit("x"))]).alias("r"),
+                resolved_col("__TruncateRootUDF_0-0-0__"),
+            ])?
+            .build();
+
+        assert_optimized_plan_eq(
+            project_plan,
+            indoc! {"
+        Project: col(r), col(__TruncateRootUDF_0-0-0__)
+          UDF foo:
+          Expr = foo(col(__TruncateRootUDF_0-0-0___)) as r
+          Passthrough Columns = col(__TruncateRootUDF_0-0-0___), col(__TruncateRootUDF_0-0-0__)
+          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Resource request = { num_cpus = 8, num_gpus = 1 }
+            Project: col(__TruncateRootUDF_0-0-0___), col(__TruncateRootUDF_0-0-0__)
+              Project: col(a) + lit(\"x\") as __TruncateRootUDF_0-0-0___, col(__TruncateRootUDF_0-0-0__)
+                DummyScanOperator
+                File schema = a#Utf8, __TruncateRootUDF_0-0-0__#Utf8
+                Partitioning keys = []
+                Output schema = a#Utf8, __TruncateRootUDF_0-0-0__#Utf8
         "},
         )?;
         Ok(())
