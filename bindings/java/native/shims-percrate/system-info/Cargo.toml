@@ -1,0 +1,8 @@
+[package]
+name="nb_system_info"
+version="0.1.0"
+edition="2021"
+[lib]
+name="nb_system_info"
+crate-type=["cdylib"]
+[workspace]

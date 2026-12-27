@@ -1,0 +1,8 @@
+[package]
+name="nb_daft_checkpoint"
+version="0.1.0"
+edition="2021"
+[lib]
+name="nb_daft_checkpoint"
+crate-type=["cdylib"]
+[workspace]

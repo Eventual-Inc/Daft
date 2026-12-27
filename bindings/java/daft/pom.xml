@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>org.bytedeco.daft</groupId><artifactId>daft-java-parent</artifactId><version>0.3.0-dev0</version></parent>
+  <artifactId>daft</artifactId>
+  <dependencies>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>javacpp</artifactId><version>${javacpp.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>javacpp</artifactId><version>${javacpp.version}</version><classifier>linux-x86_64</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>openblas</artifactId><version>0.3.34-1.5.14</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>openblas</artifactId><version>0.3.34-1.5.14</version><classifier>linux-x86_64</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>tokenizers</artifactId><version>${tokenizers.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>tokenizers-native</artifactId><version>${tokenizers.version}</version><classifier>linux-x86_64</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>hfhub</artifactId><version>${hfhub.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>hfhub-native</artifactId><version>${hfhub.version}</version><classifier>linux-x86_64</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>safetensors</artifactId><version>${safetensors.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>safetensors-native</artifactId><version>${safetensors.version}</version><classifier>linux-x86_64</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>pytorch</artifactId><version>${pytorch.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>pytorch</artifactId><version>${pytorch.version}</version><classifier>linux-x86_64-gpu</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>pytorch</artifactId><version>${pytorch.version}</version><classifier>linux-x86_64</classifier></dependency>
+  </dependencies>
+</project>

@@ -1,0 +1,7 @@
+target/
+*.class
+native/shims-percrate/*/target/
+native/shims/core/target/
+dist/
+!native/lib/*.so
+!native/lib-percrate/*.so

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.bytedeco.daft</groupId>
+  <artifactId>daft-java-parent</artifactId>
+  <version>0.3.0-dev0</version>
+  <packaging>pom</packaging>
+  <name>Daft Java Bindings (transpiled + replica) — upstream Daft 0.3.0-dev0</name>
+  <description>Java bindings for Daft 0.3.0-dev0 (Eventual-Inc/Daft @ 865feff): transpiled Rust core via JNI plus pure-Java replica, fused with Tokenizers/HF-Hub/SafeTensors/PyTorch.</description>
+  <modules><module>daft</module><module>java-examples</module></modules>
+  <properties>
+    <maven.compiler.release>25</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <javacpp.version>1.5.14</javacpp.version>
+    <tokenizers.version>0.22.1-1.5.14</tokenizers.version>
+    <hfhub.version>1.1.0-1.5.14</hfhub.version>
+    <safetensors.version>0.9.0-1.5.14</safetensors.version>
+    <pytorch.version>2.16.0-1.5.14</pytorch.version>
+    <daft.upstream.version>0.3.0-dev0</daft.upstream.version>
+    <daft.upstream.commit>865feff</daft.upstream.commit>
+  </properties>
+</project>
