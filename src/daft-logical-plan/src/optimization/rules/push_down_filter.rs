@@ -208,28 +208,30 @@ impl PushDownFilter {
                         }
 
                         let remaining_filters = if let Some(supports_pushdown) = supports_pushdown {
-                            let (pushed_filters, post_filters) =
-                                supports_pushdown.push_filters(&data_only_filter);
+                            let (pushed_filters, post_filters) = if should_negotiate_filters(
+                                &data_only_filter,
+                                external_info.pushdowns.filters.is_some(),
+                            ) {
+                                supports_pushdown.push_filters(&data_only_filter)
+                            } else {
+                                (Vec::new(), Vec::new())
+                            };
                             let mut seen = HashSet::new();
                             let pushed_filters_set = pushed_filters
                                 .iter()
                                 .flat_map(split_conjunction)
                                 .collect::<HashSet<_>>();
-                            let accepted = data_only_filter
-                                .iter()
-                                .filter(|expr| pushed_filters_set.contains(*expr))
-                                .cloned();
+                            let accepted =
+                                accepted_filter_conjuncts(&data_only_filter, &pushed_filters_set);
                             new_pushdowns = new_pushdowns
-                                .with_filters(combine_conjunction(accepted))
-                                .with_pushed_filters(
-                                    (!pushed_filters.is_empty()).then_some(pushed_filters),
-                                );
-                            data_only_filter
-                                .into_iter()
-                                .filter(|expr| !pushed_filters_set.contains(expr))
-                                .chain(post_filters)
-                                .filter(|e| seen.insert(e.clone()))
-                                .collect::<Vec<_>>()
+                                .with_filters(combine_conjunction(accepted.clone()))
+                                .with_pushed_filters((!accepted.is_empty()).then_some(accepted));
+                            remaining_data_filters(
+                                data_only_filter,
+                                &pushed_filters_set,
+                                post_filters,
+                                &mut seen,
+                            )
                         } else {
                             // Return an empty Vec if strict pushdown is not supported
                             Vec::new()
@@ -499,9 +501,42 @@ impl PushDownFilter {
     }
 }
 
+fn should_negotiate_filters(data_only_filter: &[ExprRef], existing_filters: bool) -> bool {
+    !data_only_filter.is_empty() || existing_filters
+}
+
+fn accepted_filter_conjuncts(
+    data_only_filter: &[ExprRef],
+    pushed_filters: &HashSet<ExprRef>,
+) -> Vec<ExprRef> {
+    data_only_filter
+        .iter()
+        .filter(|expr| pushed_filters.contains(*expr))
+        .cloned()
+        .collect()
+}
+
+fn remaining_data_filters(
+    data_only_filter: Vec<ExprRef>,
+    pushed_filters: &HashSet<ExprRef>,
+    post_filters: Vec<ExprRef>,
+    seen: &mut HashSet<ExprRef>,
+) -> Vec<ExprRef> {
+    data_only_filter
+        .into_iter()
+        .filter(|expr| !pushed_filters.contains(expr))
+        .chain(
+            post_filters
+                .into_iter()
+                .flat_map(|expr| split_conjunction(&expr)),
+        )
+        .filter(|expr| seen.insert(expr.clone()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::HashSet, sync::Arc};
 
     use common_error::DaftResult;
     use daft_core::prelude::*;
@@ -510,6 +545,7 @@ mod tests {
     use daft_scan::Pushdowns;
     use rstest::rstest;
 
+    use super::{accepted_filter_conjuncts, remaining_data_filters, should_negotiate_filters};
     use crate::{
         LogicalPlan,
         optimization::{
@@ -519,6 +555,43 @@ mod tests {
         },
         test::{dummy_scan_node, dummy_scan_node_with_pushdowns, dummy_scan_operator},
     };
+
+    #[test]
+    fn empty_data_filter_skips_connector_negotiation_without_existing_filters() {
+        assert!(!should_negotiate_filters(&[], false));
+        assert!(should_negotiate_filters(&[], true));
+        assert!(should_negotiate_filters(
+            &[resolved_col("a").lt(lit(2))],
+            false
+        ));
+    }
+
+    #[test]
+    fn pushed_filter_state_uses_only_structurally_accepted_conjuncts() {
+        let offered = resolved_col("a").lt(lit(10));
+        let rewritten = resolved_col("a").eq(lit(10));
+        let accepted = accepted_filter_conjuncts(&[offered], &HashSet::from([rewritten]));
+
+        assert!(accepted.is_empty());
+    }
+
+    #[test]
+    fn combined_post_filter_is_flattened_and_deduplicated() {
+        let first = resolved_col("a").lt(lit(10));
+        let second = resolved_col("a").gt(lit(0));
+        let pushed_set = HashSet::new();
+        let mut seen = HashSet::new();
+        let combined = first.clone().and(second.clone());
+
+        let remaining = remaining_data_filters(
+            vec![],
+            &pushed_set,
+            vec![combined.clone(), combined],
+            &mut seen,
+        );
+
+        assert_eq!(remaining, vec![first, second]);
+    }
 
     /// Helper that creates an optimizer with the PushDownFilter rule registered, optimizes
     /// the provided plan with said optimizer, and compares the optimized plan with
