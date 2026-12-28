@@ -1,7 +1,8 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use common_error::{DaftError, DaftResult};
 use common_treenode::{Transformed, TreeNode};
+use daft_algebra::boolean::split_conjunction;
 use daft_core::{count_mode::CountMode, prelude::Schema};
 use daft_dsl::{AggExpr, Expr, ExprRef};
 
@@ -47,28 +48,47 @@ impl OptimizerRule for PushDownAggregation {
                                 SourceInfo::Physical(external_info) => {
                                     let scan_op = external_info.scan_state.get_scan_op().0.clone();
 
-                                    // Enhanced check: support filter+count pushdown
-                                    let is_remaining_filters = if let Some(supports_pushdown) =
-                                        scan_op.as_pushdown_filter()
-                                        && self.strict_pushdown
+                                    let pushdowns = &external_info.pushdowns;
+                                    if !scan_op.supports_count_pushdown()
+                                        || !is_count_mode_supported(count_mode)
+                                        || pushdowns.limit.is_some()
                                     {
-                                        let (_pushed_filters, post_filters) = supports_pushdown
-                                            .push_filters(
-                                                external_info.pushdowns.filters.as_slice(),
-                                            );
-                                        post_filters.is_empty()
-                                    } else {
-                                        external_info.pushdowns.filters.is_none()
+                                        return Ok(Transformed::no(node.clone()));
+                                    }
+                                    // When the filter rule has already negotiated the source
+                                    // filters, use its result without mutating the connector.
+                                    let mut count_pushdowns = pushdowns.clone();
+                                    let all_filters_pushed = match &pushdowns.filters {
+                                        None => true,
+                                        Some(_) if !self.strict_pushdown => false,
+                                        Some(predicate) if pushdowns.pushed_filters.is_some() => {
+                                            previously_pushed_filters_are_complete(
+                                                predicate,
+                                                pushdowns.pushed_filters.as_deref(),
+                                                scan_op.as_pushdown_filter().is_some(),
+                                            )
+                                        }
+                                        Some(predicate) => {
+                                            scan_op.as_pushdown_filter().is_some_and(|connector| {
+                                                let predicates = split_conjunction(predicate);
+                                                let (pushed, residual) =
+                                                    connector.push_filters(&predicates);
+                                                let fully_pushed = negotiated_filters_are_complete(
+                                                    &predicates,
+                                                    &pushed,
+                                                    &residual,
+                                                );
+                                                if fully_pushed {
+                                                    count_pushdowns = count_pushdowns
+                                                        .with_pushed_filters(Some(predicates));
+                                                }
+                                                fully_pushed
+                                            })
+                                        }
                                     };
-                                    let can_pushdown = scan_op.supports_count_pushdown()
-                                        && is_count_mode_supported(count_mode)
-                                        && is_remaining_filters
-                                        && external_info.pushdowns.limit.is_none();
-
-                                    if can_pushdown {
+                                    if all_filters_pushed {
                                         // Create new pushdown info with count aggregation
-                                        let new_pushdowns = external_info
-                                            .pushdowns
+                                        let new_pushdowns = count_pushdowns
                                             .with_aggregation(Some(aggregations[0].clone()));
 
                                         let field = aggregations[0].to_field(&input.schema())?;
@@ -111,6 +131,35 @@ impl OptimizerRule for PushDownAggregation {
     }
 }
 
+fn all_conjuncts_covered(predicates: &[ExprRef], pushed_filters: &[ExprRef]) -> bool {
+    let pushed = pushed_filters
+        .iter()
+        .flat_map(split_conjunction)
+        .collect::<HashSet<_>>();
+    predicates
+        .iter()
+        .flat_map(split_conjunction)
+        .all(|predicate| pushed.contains(&predicate))
+}
+
+fn negotiated_filters_are_complete(
+    predicates: &[ExprRef],
+    pushed_filters: &[ExprRef],
+    residual: &[ExprRef],
+) -> bool {
+    residual.is_empty() && all_conjuncts_covered(predicates, pushed_filters)
+}
+
+fn previously_pushed_filters_are_complete(
+    predicate: &ExprRef,
+    pushed_filters: Option<&[ExprRef]>,
+    has_pushdown_filter: bool,
+) -> bool {
+    has_pushdown_filter
+        && pushed_filters
+            .is_some_and(|pushed| all_conjuncts_covered(&split_conjunction(predicate), pushed))
+}
+
 // Check if expression is count aggregation
 fn is_count_expr(expr: &ExprRef) -> Option<&CountMode> {
     match expr.as_ref() {
@@ -139,10 +188,15 @@ mod tests {
     use std::sync::Arc;
 
     use common_error::DaftResult;
+    use daft_algebra::boolean::split_conjunction;
     use daft_core::prelude::*;
     use daft_dsl::{AggExpr, Expr, lit, resolved_col, unresolved_col};
     use daft_scan::Pushdowns;
 
+    use super::{
+        all_conjuncts_covered, negotiated_filters_are_complete,
+        previously_pushed_filters_are_complete,
+    };
     use crate::{
         LogicalPlan,
         optimization::{
@@ -154,6 +208,56 @@ mod tests {
             dummy_scan_node, dummy_scan_node_with_pushdowns, dummy_scan_operator_for_aggregation,
         },
     };
+
+    #[test]
+    fn count_pushdown_requires_every_filter_conjunct_to_be_pushed() {
+        let first = resolved_col("a").lt(lit(10));
+        let second = resolved_col("a").gt(lit(0));
+        let predicates = split_conjunction(&first.clone().and(second.clone()));
+
+        assert!(!all_conjuncts_covered(&predicates, &[]));
+        assert!(!all_conjuncts_covered(
+            &predicates,
+            std::slice::from_ref(&first)
+        ));
+        assert!(all_conjuncts_covered(&predicates, &predicates));
+
+        // Pushed filters without a pushdown connector must not be trusted.
+        assert!(!previously_pushed_filters_are_complete(
+            &first.clone().and(second.clone()),
+            Some(&predicates),
+            false,
+        ));
+        assert!(!previously_pushed_filters_are_complete(
+            &first.and(second),
+            Some(&[]),
+            true,
+        ));
+    }
+
+    #[test]
+    fn count_pushdown_requires_complete_connector_acknowledgement() {
+        let first = resolved_col("a").lt(lit(10));
+        let second = resolved_col("a").gt(lit(0));
+        let predicates = vec![first.clone(), second.clone()];
+
+        assert!(!negotiated_filters_are_complete(&predicates, &[], &[]));
+        assert!(!negotiated_filters_are_complete(
+            &predicates,
+            std::slice::from_ref(&first),
+            &[]
+        ));
+        assert!(!negotiated_filters_are_complete(
+            &predicates,
+            &predicates,
+            std::slice::from_ref(&second)
+        ));
+        assert!(negotiated_filters_are_complete(
+            &predicates,
+            &predicates,
+            &[]
+        ));
+    }
 
     fn assert_optimized_plan_eq(
         plan: Arc<LogicalPlan>,
@@ -314,7 +418,8 @@ mod tests {
         let expected = dummy_scan_node_with_pushdowns(
             scan_op,
             Pushdowns::default()
-                .with_filters(Some(pushable_filter))
+                .with_filters(Some(pushable_filter.clone()))
+                .with_pushed_filters(Some(vec![pushable_filter]))
                 .with_aggregation(Some(Arc::new(Expr::Agg(AggExpr::Count(
                     resolved_col("a"),
                     CountMode::All,
@@ -325,6 +430,34 @@ mod tests {
 
         assert_optimized_plan_eq(plan, expected)?;
         Ok(())
+    }
+
+    #[test]
+    fn agg_count_all_reuses_negotiated_strict_filter() -> DaftResult<()> {
+        let scan_op =
+            dummy_scan_operator_for_aggregation(vec![Field::new("a", DataType::UInt64)], true);
+
+        // The dummy connector rejects IsIn on a fresh negotiation. Simulate a
+        // source that has already accepted this predicate during filter pushdown.
+        let accepted = resolved_col("a").is_in(vec![lit(2)]);
+        let pushdowns = Pushdowns::default()
+            .with_filters(Some(accepted.clone()))
+            .with_pushed_filters(Some(vec![accepted]));
+        let plan = dummy_scan_node_with_pushdowns(scan_op.clone(), pushdowns.clone())
+            .aggregate(vec![unresolved_col("a").count(CountMode::All)], vec![])?
+            .build();
+
+        let expected = dummy_scan_node_with_pushdowns(
+            scan_op,
+            pushdowns.with_aggregation(Some(Arc::new(Expr::Agg(AggExpr::Count(
+                resolved_col("a"),
+                CountMode::All,
+            ))))),
+        )
+        .aggregate(vec![unresolved_col("a").sum()], vec![])?
+        .build();
+
+        assert_optimized_plan_eq(plan, expected)
     }
 
     #[test]
