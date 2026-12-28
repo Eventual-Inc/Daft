@@ -8,6 +8,7 @@ use crate::series::utils::python_fn::run_python_binary_bool_operator;
 use crate::{
     array::ops::DaftCompare,
     datatypes::{BooleanArray, InferDataType},
+    prelude::Operator,
     series::Series,
     with_match_comparable_daft_types,
 };
@@ -37,6 +38,18 @@ impl CompareOp {
         }
     }
 
+    fn array_operator(self) -> Operator {
+        match self {
+            Self::Equal => Operator::Eq,
+            Self::NotEqual => Operator::NotEq,
+            Self::Lt => Operator::Lt,
+            Self::Lte => Operator::LtEq,
+            Self::Gt => Operator::Gt,
+            Self::Gte => Operator::GtEq,
+            Self::EqNullSafe => Operator::EqNullSafe,
+        }
+    }
+
     fn apply<L, R>(self, lhs: &L, rhs: &R) -> DaftResult<BooleanArray>
     where
         L: for<'a> DaftCompare<&'a R, Output = DaftResult<BooleanArray>>,
@@ -61,6 +74,18 @@ fn compare_dispatch(lhs: &Series, rhs: &Series, op: CompareOp) -> DaftResult<Boo
         DataType::Boolean,
         "All comparisons should result in a Boolean output type, got {output_type}",
     );
+    if let (DataType::Timestamp(lhs_unit, _), DataType::Timestamp(rhs_unit, _)) =
+        (lhs.data_type(), rhs.data_type())
+        && lhs_unit != rhs_unit
+    {
+        return lhs.timestamp()?.compare_mixed_units(
+            rhs.timestamp()?,
+            *lhs_unit,
+            *rhs_unit,
+            op.array_operator(),
+        );
+    }
+
     let (lhs, rhs) = if let Some(intermediate_type) = intermediate_type {
         (
             Cow::Owned(lhs.cast(&intermediate_type)?),
