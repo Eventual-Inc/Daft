@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from functools import partial
@@ -645,11 +646,18 @@ def test_flight_shuffles_of_two_drivers_do_not_mix(tmp_path):
     try:
         for name in range(2):
             log = tmp_path / f"{name}.log"  # a file never fills up, as a pipe that nobody reads yet does
-            with log.open("w") as stderr:
+            with log.open("w") as output:
                 command = [sys.executable, "-c", _DRIVER, str(name), address, str(tmp_path)]
-                drivers[log] = subprocess.Popen(command, stderr=stderr)
-        for log, driver in drivers.items():
-            assert driver.wait(timeout=120) == 0, log.read_text()[-2000:]
+                drivers[log] = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+        # A driver that fails leaves the other one waiting for it, so watch both at once.
+        deadline = time.monotonic() + 120
+        codes = [None, None]
+        while None in codes and not any(codes) and time.monotonic() < deadline:
+            time.sleep(0.1)
+            codes = [driver.poll() for driver in drivers.values()]
+        logs = "".join(f"\n--- {log.name}\n{log.read_text()[-2000:]}" for log in drivers)
+        assert codes == [0, 0], f"exit codes of the drivers: {codes}{logs}"
     finally:
         for driver in drivers.values():
             driver.kill()
+            driver.wait(timeout=10)
