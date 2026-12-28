@@ -16,8 +16,11 @@ use crate::{
 mod flight;
 mod ray;
 
-fn make_shuffle_id(context: &PipelineNodeContext) -> u64 {
-    ((context.query_idx as u64) << 32) | (context.node_id as u64)
+/// An ID that no other shuffle on the cluster has. It is drawn at random because drivers on one
+/// cluster can share shuffle directories while each counts its queries and nodes from zero, and the
+/// query count starts over after 65,536 queries.
+fn make_shuffle_id() -> u64 {
+    rand::random()
 }
 
 /// A shuffle node's resolved backend: the plan-level [`ShuffleBackend`] with this
@@ -45,7 +48,7 @@ impl ShuffleContext {
                     compression,
                     ..
                 } => ShuffleBackend::Flight {
-                    shuffle_id: make_shuffle_id(context),
+                    shuffle_id: make_shuffle_id(),
                     shuffle_dirs,
                     compression,
                 },
