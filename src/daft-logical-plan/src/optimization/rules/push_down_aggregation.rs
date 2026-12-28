@@ -229,7 +229,7 @@ mod tests {
             false,
         ));
         assert!(!previously_pushed_filters_are_complete(
-            &first.clone().and(second),
+            &first.and(second),
             Some(&[]),
             true,
         ));
@@ -244,7 +244,7 @@ mod tests {
         assert!(!negotiated_filters_are_complete(&predicates, &[], &[]));
         assert!(!negotiated_filters_are_complete(
             &predicates,
-            &[first.clone()],
+            std::slice::from_ref(&first),
             &[]
         ));
         assert!(!negotiated_filters_are_complete(
