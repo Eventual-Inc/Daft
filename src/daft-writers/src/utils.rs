@@ -1,8 +1,57 @@
 use std::path::{Path, PathBuf};
 
+use arrow_schema::ArrowError;
+use chrono::FixedOffset;
+use chrono_tz::Tz;
 use common_error::{DaftError, DaftResult};
 use daft_io::{SourceType, utils::ObjectPath};
 use daft_recordbatch::RecordBatch;
+
+/// Parsed Arrow timestamp timezone supporting both IANA timezone names and fixed UTC offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimestampTimezone {
+    Tz(Tz),
+    Fixed(FixedOffset),
+}
+
+/// Parses a fixed UTC offset in Arrow's supported formats (`[+-]HH:MM`, `[+-]HHMM`, or `[+-]HH`).
+fn parse_fixed_offset(tz: &str) -> Option<FixedOffset> {
+    let bytes = tz.as_bytes();
+    let [h1, h2, m1, m2] = match bytes {
+        [b'+' | b'-', h1, h2, b':', m1, m2] => [*h1, *h2, *m1, *m2],
+        [b'+' | b'-', h1, h2, m1, m2] => [*h1, *h2, *m1, *m2],
+        [b'+' | b'-', h1, h2] => [*h1, *h2, b'0', b'0'],
+        _ => return None,
+    };
+    if !h1.is_ascii_digit() || !h2.is_ascii_digit() || !m1.is_ascii_digit() || !m2.is_ascii_digit()
+    {
+        return None;
+    }
+
+    let hours = i32::from((h1 - b'0') * 10 + (h2 - b'0'));
+    let minutes = i32::from((m1 - b'0') * 10 + (m2 - b'0'));
+    if hours >= 24 || minutes >= 60 {
+        return None;
+    }
+
+    let secs = hours * 3600 + minutes * 60;
+    match bytes[0] {
+        b'+' => FixedOffset::east_opt(secs),
+        b'-' => FixedOffset::west_opt(secs),
+        _ => None,
+    }
+}
+
+/// Parses an Arrow timestamp timezone string as either an IANA timezone or a fixed UTC offset.
+pub(crate) fn parse_timestamp_timezone(tz: &str) -> Result<TimestampTimezone, ArrowError> {
+    if let Ok(parsed) = tz.parse::<Tz>() {
+        Ok(TimestampTimezone::Tz(parsed))
+    } else if let Some(offset) = parse_fixed_offset(tz) {
+        Ok(TimestampTimezone::Fixed(offset))
+    } else {
+        Err(ArrowError::ComputeError(format!("Invalid timezone: {tz}")))
+    }
+}
 
 /// The default value used by Hive for null partition values.
 const DEFAULT_PARTITION_VALUE: &str = "__HIVE_DEFAULT_PARTITION__";
@@ -138,6 +187,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::create_array;
+    use chrono::FixedOffset;
+    use chrono_tz::Tz;
     use common_error::{DaftError, DaftResult};
     use daft_core::{
         prelude::{DataType, Field},
@@ -145,7 +196,10 @@ mod tests {
     };
     use daft_recordbatch::RecordBatch;
 
-    use crate::utils::{build_object_path, record_batch_to_partition_path};
+    use crate::utils::{
+        TimestampTimezone, build_object_path, parse_timestamp_timezone,
+        record_batch_to_partition_path,
+    };
 
     #[test]
     fn test_record_batch_to_partition_string() -> DaftResult<()> {
@@ -253,5 +307,69 @@ mod tests {
         assert_eq!(path, PathBuf::from("bucket/prefix/file.parquet"));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_timestamp_timezone() {
+        assert_eq!(
+            parse_timestamp_timezone("UTC").unwrap(),
+            TimestampTimezone::Tz(Tz::UTC)
+        );
+        assert_eq!(
+            parse_timestamp_timezone("Asia/Kolkata").unwrap(),
+            TimestampTimezone::Tz(Tz::Asia__Kolkata)
+        );
+        assert_eq!(
+            parse_timestamp_timezone("America/New_York").unwrap(),
+            TimestampTimezone::Tz(Tz::America__New_York)
+        );
+        assert_eq!(
+            parse_timestamp_timezone("Etc/GMT+5").unwrap(),
+            TimestampTimezone::Tz(Tz::Etc__GMTPlus5)
+        );
+
+        let fixed_cases = [
+            ("+05:30", 5 * 3600 + 30 * 60),
+            ("-04:00", -4 * 3600),
+            ("-03:30", -(3 * 3600 + 30 * 60)),
+            ("-00:30", -30 * 60),
+            ("+00:00", 0),
+            ("-00:00", 0),
+            ("+23:59", 23 * 3600 + 59 * 60),
+            ("-23:59", -(23 * 3600 + 59 * 60)),
+            ("+0530", 5 * 3600 + 30 * 60),
+            ("-0400", -4 * 3600),
+            ("+05", 5 * 3600),
+            ("-04", -4 * 3600),
+        ];
+        for (input, expected_secs) in fixed_cases {
+            assert_eq!(
+                parse_timestamp_timezone(input).unwrap(),
+                TimestampTimezone::Fixed(FixedOffset::east_opt(expected_secs).unwrap()),
+                "input={input}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "America/New_Yrok",
+            "+24:00",
+            "-24:00",
+            "+05:60",
+            "+05:99",
+            "+5:30",
+            "05:30",
+            "+05:30:00",
+            "+05:30abc",
+            "+",
+            "−04:00",
+        ] {
+            let err = parse_timestamp_timezone(invalid).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Compute error: Invalid timezone: {invalid}"),
+                "invalid={invalid:?}"
+            );
+        }
     }
 }
