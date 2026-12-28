@@ -187,6 +187,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::create_array;
+    use chrono::FixedOffset;
+    use chrono_tz::Tz;
     use common_error::{DaftError, DaftResult};
     use daft_core::{
         prelude::{DataType, Field},
@@ -194,7 +196,10 @@ mod tests {
     };
     use daft_recordbatch::RecordBatch;
 
-    use crate::utils::{build_object_path, record_batch_to_partition_path};
+    use crate::utils::{
+        TimestampTimezone, build_object_path, parse_timestamp_timezone,
+        record_batch_to_partition_path,
+    };
 
     #[test]
     fn test_record_batch_to_partition_string() -> DaftResult<()> {
@@ -306,11 +311,6 @@ mod tests {
 
     #[test]
     fn test_parse_timestamp_timezone() {
-        use chrono::FixedOffset;
-        use chrono_tz::Tz;
-
-        use crate::utils::{TimestampTimezone, parse_timestamp_timezone};
-
         assert_eq!(
             parse_timestamp_timezone("UTC").unwrap(),
             TimestampTimezone::Tz(Tz::UTC)

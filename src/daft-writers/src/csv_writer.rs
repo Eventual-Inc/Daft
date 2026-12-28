@@ -404,12 +404,38 @@ fn make_csv_writer<B: StorageBackend + Send + Sync>(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{io::Cursor, path::PathBuf};
 
-    use arrow_array::TimestampMicrosecondArray;
+    use arrow_array::{Array, StringArray, TimestampMicrosecondArray};
+    use arrow_csv::ReaderBuilder as CsvReaderBuilder;
     use chrono::NaiveDate;
 
     use super::*;
+
+    fn parse_csv_created_column(content: &str) -> Vec<Option<String>> {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "created",
+            ArrowDataType::Utf8,
+            true,
+        )]));
+        let reader = CsvReaderBuilder::new(schema)
+            .with_header(true)
+            .build(Cursor::new(content.as_bytes()))
+            .expect("CSV output should parse with arrow-csv");
+        let mut out = Vec::new();
+        for batch in reader {
+            let batch = batch.expect("CSV batch should parse cleanly");
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("expected Utf8 column");
+            for i in 0..col.len() {
+                out.push((!col.is_null(i)).then(|| col.value(i).to_string()));
+            }
+        }
+        out
+    }
 
     struct TestTempDir(PathBuf);
 
@@ -496,6 +522,11 @@ mod tests {
             )
             .await?;
             assert_eq!(content, format!("created\n{expected}\n\"\"\n"), "tz={tz}");
+            assert_eq!(
+                parse_csv_created_column(&content),
+                vec![Some(expected.to_string()), None],
+                "arrow-csv parsed rows for tz={tz}"
+            );
         }
 
         // Date-only format should still apply the fixed offset (e.g. rolling over to next day).
@@ -521,6 +552,10 @@ mod tests {
         // Default ISO 8601 formatting (timestamp_format=None) continues to work with fixed offsets.
         let default_fmt = write_csv_timestamp(vec![Some(instant_us)], Some("+05:30"), None).await?;
         assert_eq!(default_fmt, "created\n2026-12-21T17:30:00+05:30\n");
+        assert_eq!(
+            parse_csv_created_column(&default_fmt),
+            vec![Some("2026-12-21T17:30:00+05:30".to_string())]
+        );
 
         Ok(())
     }
