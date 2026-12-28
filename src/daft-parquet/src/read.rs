@@ -766,8 +766,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_mixed_timestamp_predicates_with_and_without_parquet_statistics() -> DaftResult<()> {
+    fn assert_mixed_timestamp_parquet_predicates(
+        row_group_slices: &[(usize, usize)],
+        cases: &[(ExprRef, Vec<usize>, Vec<i64>)],
+    ) -> DaftResult<()> {
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int64, false),
             ArrowField::new(
@@ -785,18 +787,9 @@ mod tests {
         )
         .unwrap();
         let schema = Schema::try_from(arrow_schema.as_ref())?;
-        let us = |ticks| lit(Literal::Timestamp(ticks, TimeUnit::Microseconds, None));
-        let cases = [
-            (resolved_col("ts").eq(us(123_000)), vec![2], vec![3]),
-            (resolved_col("ts").eq(us(123_001)), vec![], vec![]),
-            (
-                resolved_col("ts").gt(us(-1_001)),
-                vec![1, 2, 3],
-                vec![2, 3, 4],
-            ),
-        ];
         let io_client = Arc::new(IOClient::new(IOConfig::default().into())?);
         let runtime = get_io_runtime(true);
+        let all_groups = (0..row_group_slices.len()).collect::<Vec<_>>();
 
         for statistics in [EnabledStatistics::Chunk, EnabledStatistics::None] {
             let path = std::env::temp_dir().join(format!(
@@ -810,8 +803,8 @@ mod tests {
             let file = std::fs::File::create_new(&path).unwrap();
             let mut writer =
                 ArrowWriter::try_new(file, arrow_schema.clone(), Some(properties)).unwrap();
-            for offset in 0..batch.num_rows() {
-                writer.write(&batch.slice(offset, 1)).unwrap();
+            for &(offset, length) in row_group_slices {
+                writer.write(&batch.slice(offset, length)).unwrap();
                 writer.flush().unwrap();
             }
             writer.close().unwrap();
@@ -826,8 +819,8 @@ mod tests {
                     None,
                 )
                 .await?;
-                assert_eq!(metadata.num_row_groups(), 4);
-                for (predicate, expected_groups, expected_ids) in &cases {
+                assert_eq!(metadata.num_row_groups(), row_group_slices.len());
+                for (predicate, expected_groups, expected_ids) in cases {
                     let groups = crate::helpers::prune_row_groups(
                         metadata.as_ref(),
                         None,
@@ -838,7 +831,7 @@ mod tests {
                         uri,
                     )?;
                     if statistics == EnabledStatistics::None {
-                        assert_eq!(groups, [0, 1, 2, 3]);
+                        assert_eq!(groups, all_groups);
                     } else {
                         assert_eq!(&groups, expected_groups);
                     }
@@ -861,6 +854,35 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn test_mixed_timestamp_predicates_with_and_without_parquet_statistics() -> DaftResult<()> {
+        let us = |ticks| lit(Literal::Timestamp(ticks, TimeUnit::Microseconds, None));
+        let cases = [
+            (resolved_col("ts").eq(us(123_000)), vec![2], vec![3]),
+            (resolved_col("ts").eq(us(123_001)), vec![], vec![]),
+            (
+                resolved_col("ts").gt(us(-1_001)),
+                vec![1, 2, 3],
+                vec![2, 3, 4],
+            ),
+        ];
+        assert_mixed_timestamp_parquet_predicates(&[(0, 1), (1, 1), (2, 1), (3, 1)], &cases)
+    }
+
+    #[test]
+    fn test_mixed_timestamp_predicates_multi_row_group_with_and_without_parquet_statistics()
+    -> DaftResult<()> {
+        let us = |ticks| lit(Literal::Timestamp(ticks, TimeUnit::Microseconds, None));
+        let cases = [
+            (resolved_col("ts").eq(us(123_000)), vec![1], vec![3]),
+            (resolved_col("ts").eq(us(123_001)), vec![1], vec![]),
+            (resolved_col("ts").gt(us(124_000)), vec![], vec![]),
+            (resolved_col("ts").gt(us(-1_001)), vec![0, 1], vec![2, 3, 4]),
+            (resolved_col("ts").gt(us(-1_000)), vec![1], vec![3, 4]),
+        ];
+        assert_mixed_timestamp_parquet_predicates(&[(0, 2), (2, 2)], &cases)
     }
 
     /// Regression test: streaming with a limit equal to the batch size should

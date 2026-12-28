@@ -100,6 +100,27 @@ fn comparison_broadcast_info(
     }
 }
 
+#[inline]
+fn scaled_timestamp_value(
+    values: &[i64],
+    nulls: Option<&NullBuffer>,
+    idx: usize,
+    scale: i128,
+) -> Option<i128> {
+    nulls
+        .is_none_or(|nulls| nulls.is_valid(idx))
+        .then(|| values[idx] as i128 * scale)
+}
+
+#[inline]
+fn compare_scaled_values(lhs: Option<i128>, rhs: Option<i128>, op: Operator) -> Option<bool> {
+    match (lhs, rhs) {
+        (Some(lhs), Some(rhs)) => Some(compare_op_matches_ordering(op, lhs.cmp(&rhs))),
+        (lhs, rhs) if op == Operator::EqNullSafe => Some(lhs.is_none() && rhs.is_none()),
+        _ => None,
+    }
+}
+
 impl TimestampArray {
     pub(crate) fn compare_mixed_units(
         &self,
@@ -110,26 +131,48 @@ impl TimestampArray {
     ) -> DaftResult<BooleanArray> {
         let (len, lhs_scalar, rhs_scalar) =
             comparison_broadcast_info(self.name(), self.len(), rhs.name(), rhs.len())?;
+        let mut results = BooleanBuilder::with_capacity(len);
+        if len == 0 {
+            return Ok(BooleanArray::from_builder(self.name(), results));
+        }
 
         // Nanoseconds in i128 can represent every i64 timestamp without truncation.
         let lhs_scale =
             (TimeUnit::Nanoseconds.to_scale_factor() / lhs_unit.to_scale_factor()) as i128;
         let rhs_scale =
             (TimeUnit::Nanoseconds.to_scale_factor() / rhs_unit.to_scale_factor()) as i128;
-        let mut results = BooleanBuilder::with_capacity(len);
-        for idx in 0..len {
-            let lhs_value = self.get(if lhs_scalar { 0 } else { idx });
-            let rhs_value = rhs.get(if rhs_scalar { 0 } else { idx });
-            let result = match (lhs_value, rhs_value) {
-                (Some(lhs), Some(rhs)) => {
-                    let lhs = lhs as i128 * lhs_scale;
-                    let rhs = rhs as i128 * rhs_scale;
-                    Some(compare_op_matches_ordering(op, lhs.cmp(&rhs)))
+        let lhs_values = self.physical.as_slice();
+        let lhs_nulls = self.physical.nulls();
+        let rhs_values = rhs.physical.as_slice();
+        let rhs_nulls = rhs.physical.nulls();
+
+        match (lhs_scalar, rhs_scalar) {
+            (true, true) => {
+                let lhs_value = scaled_timestamp_value(lhs_values, lhs_nulls, 0, lhs_scale);
+                let rhs_value = scaled_timestamp_value(rhs_values, rhs_nulls, 0, rhs_scale);
+                results.append_option(compare_scaled_values(lhs_value, rhs_value, op));
+            }
+            (true, false) => {
+                let lhs_value = scaled_timestamp_value(lhs_values, lhs_nulls, 0, lhs_scale);
+                for idx in 0..len {
+                    let rhs_value = scaled_timestamp_value(rhs_values, rhs_nulls, idx, rhs_scale);
+                    results.append_option(compare_scaled_values(lhs_value, rhs_value, op));
                 }
-                (lhs, rhs) if op == Operator::EqNullSafe => Some(lhs.is_none() && rhs.is_none()),
-                _ => None,
-            };
-            results.append_option(result);
+            }
+            (false, true) => {
+                let rhs_value = scaled_timestamp_value(rhs_values, rhs_nulls, 0, rhs_scale);
+                for idx in 0..len {
+                    let lhs_value = scaled_timestamp_value(lhs_values, lhs_nulls, idx, lhs_scale);
+                    results.append_option(compare_scaled_values(lhs_value, rhs_value, op));
+                }
+            }
+            (false, false) => {
+                for idx in 0..len {
+                    let lhs_value = scaled_timestamp_value(lhs_values, lhs_nulls, idx, lhs_scale);
+                    let rhs_value = scaled_timestamp_value(rhs_values, rhs_nulls, idx, rhs_scale);
+                    results.append_option(compare_scaled_values(lhs_value, rhs_value, op));
+                }
+            }
         }
         Ok(BooleanArray::from_builder(self.name(), results))
     }
@@ -1058,8 +1101,9 @@ mod tests {
         },
         datatypes::{
             BinaryArray, BooleanArray, DataType, Field, FixedSizeBinaryArray, Int64Array,
-            NullArray, Utf8Array,
+            NullArray, TimeUnit, Utf8Array,
         },
+        prelude::{Operator, TimestampArray},
         series::IntoSeries,
     };
 
@@ -1821,6 +1865,138 @@ mod tests {
 
         let result: Vec<_> = op(&left, &right)?.into_iter().collect();
         assert_eq!(result[..], expected[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn compare_mixed_unit_timestamps_broadcast_and_nulls() -> DaftResult<()> {
+        let make_ts = |name, unit, values: &[Option<i64>]| {
+            let physical =
+                Int64Array::from_iter(Field::new(name, DataType::Int64), values.iter().copied());
+            TimestampArray::new(Field::new(name, DataType::Timestamp(unit, None)), physical)
+        };
+
+        let ms_empty = make_ts("ms", TimeUnit::Milliseconds, &[]);
+        let us_empty = make_ts("us", TimeUnit::Microseconds, &[]);
+        let ms_scalar = make_ts("ms", TimeUnit::Milliseconds, &[Some(123)]);
+        let us_scalar = make_ts("us", TimeUnit::Microseconds, &[Some(123_000)]);
+        let us_null = make_ts("us", TimeUnit::Microseconds, &[None]);
+        let ms_null = make_ts("ms", TimeUnit::Milliseconds, &[None]);
+        let ms_arr = make_ts("ms", TimeUnit::Milliseconds, &[Some(123), None, Some(124)]);
+        let us_arr = make_ts(
+            "us",
+            TimeUnit::Microseconds,
+            &[Some(123_000), None, Some(124_001)],
+        );
+
+        // len == 0 cases: (0, 0), (1, 0), (0, 1)
+        for (lhs, rhs) in [
+            (&ms_empty, &us_empty),
+            (&ms_scalar, &us_empty),
+            (&ms_empty, &us_scalar),
+        ] {
+            let out = lhs.compare_mixed_units(
+                rhs,
+                TimeUnit::Milliseconds,
+                TimeUnit::Microseconds,
+                Operator::Eq,
+            )?;
+            assert_eq!(out.name(), "ms");
+            assert!(out.is_empty());
+        }
+
+        // (true, true) scalar-scalar with values and nulls
+        let out: Vec<_> = ms_scalar
+            .compare_mixed_units(
+                &us_scalar,
+                TimeUnit::Milliseconds,
+                TimeUnit::Microseconds,
+                Operator::Eq,
+            )?
+            .into_iter()
+            .collect();
+        assert_eq!(out, vec![Some(true)]);
+
+        let out: Vec<_> = ms_null
+            .compare_mixed_units(
+                &us_null,
+                TimeUnit::Milliseconds,
+                TimeUnit::Microseconds,
+                Operator::EqNullSafe,
+            )?
+            .into_iter()
+            .collect();
+        assert_eq!(out, vec![Some(true)]);
+
+        let out: Vec<_> = ms_null
+            .compare_mixed_units(
+                &us_scalar,
+                TimeUnit::Milliseconds,
+                TimeUnit::Microseconds,
+                Operator::Eq,
+            )?
+            .into_iter()
+            .collect();
+        assert_eq!(out, vec![None]);
+
+        // (true, false) scalar-array with value and null scalar
+        let out: Vec<_> = ms_scalar
+            .compare_mixed_units(
+                &us_arr,
+                TimeUnit::Milliseconds,
+                TimeUnit::Microseconds,
+                Operator::Lt,
+            )?
+            .into_iter()
+            .collect();
+        assert_eq!(out, vec![Some(false), None, Some(true)]);
+
+        let out: Vec<_> = ms_null
+            .compare_mixed_units(
+                &us_arr,
+                TimeUnit::Milliseconds,
+                TimeUnit::Microseconds,
+                Operator::EqNullSafe,
+            )?
+            .into_iter()
+            .collect();
+        assert_eq!(out, vec![Some(false), Some(true), Some(false)]);
+
+        // (false, true) array-scalar with value and null scalar
+        let out: Vec<_> = ms_arr
+            .compare_mixed_units(
+                &us_scalar,
+                TimeUnit::Milliseconds,
+                TimeUnit::Microseconds,
+                Operator::Eq,
+            )?
+            .into_iter()
+            .collect();
+        assert_eq!(out, vec![Some(true), None, Some(false)]);
+
+        let out: Vec<_> = ms_arr
+            .compare_mixed_units(
+                &us_null,
+                TimeUnit::Milliseconds,
+                TimeUnit::Microseconds,
+                Operator::EqNullSafe,
+            )?
+            .into_iter()
+            .collect();
+        assert_eq!(out, vec![Some(false), Some(true), Some(false)]);
+
+        // (false, false) array-array
+        let out: Vec<_> = ms_arr
+            .compare_mixed_units(
+                &us_arr,
+                TimeUnit::Milliseconds,
+                TimeUnit::Microseconds,
+                Operator::EqNullSafe,
+            )?
+            .into_iter()
+            .collect();
+        assert_eq!(out, vec![Some(true), Some(true), Some(false)]);
+
         Ok(())
     }
 }

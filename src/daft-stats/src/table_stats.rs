@@ -288,22 +288,56 @@ mod test {
 
     #[test]
     fn test_mixed_timestamp_precision_keeps_exact_predicate_bounds() -> crate::Result<()> {
-        let table = RecordBatch::from_nonempty_columns(vec![
-            Series::from(Literal::Timestamp(123, TimeUnit::Milliseconds, None)).rename("positive"),
-            Series::from(Literal::Timestamp(-1, TimeUnit::Milliseconds, None)).rename("negative"),
+        let ms_col = |name, values: &[i64]| {
+            TimestampArray::new(
+                Field::new(name, DataType::Timestamp(TimeUnit::Milliseconds, None)),
+                Int64Array::from_slice(name, values),
+            )
+            .into_series()
+        };
+        let us = |value| lit(Literal::Timestamp(value, TimeUnit::Microseconds, None));
+
+        // Point intervals (lower == upper)
+        let point_table = RecordBatch::from_nonempty_columns(vec![
+            ms_col("positive", &[123]),
+            ms_col("negative", &[-1]),
         ])
         .unwrap();
-        let table_stats = TableStatistics::from_table(&table);
-        let us = |value| lit(Literal::Timestamp(value, TimeUnit::Microseconds, None));
-        let checks = [
+        let point_stats = TableStatistics::from_table(&point_table);
+        let point_checks = [
             (resolved_col("positive").eq(us(123_000)), TruthValue::True),
             (resolved_col("positive").eq(us(123_001)), TruthValue::False),
             (resolved_col("negative").gt(us(-1_001)), TruthValue::True),
         ];
-        for (expr, expected) in checks {
-            let bound = BoundExpr::try_new(expr, &table.schema).context(DaftCoreComputeSnafu)?;
+        for (expr, expected) in point_checks {
+            let bound =
+                BoundExpr::try_new(expr, &point_table.schema).context(DaftCoreComputeSnafu)?;
             assert_eq!(
-                table_stats.eval_expression(&bound)?.to_truth_value(),
+                point_stats.eval_expression(&bound)?.to_truth_value(),
+                expected
+            );
+        }
+
+        // Multi-value intervals (lower < upper)
+        let interval_table = RecordBatch::from_nonempty_columns(vec![
+            ms_col("positive", &[123, 124]),
+            ms_col("negative", &[-2, -1]),
+        ])
+        .unwrap();
+        let interval_stats = TableStatistics::from_table(&interval_table);
+        let interval_checks = [
+            (resolved_col("positive").eq(us(123_001)), TruthValue::Maybe),
+            (resolved_col("positive").gt(us(124_000)), TruthValue::False),
+            (resolved_col("positive").gt(us(123_999)), TruthValue::Maybe),
+            (resolved_col("positive").gt(us(122_999)), TruthValue::True),
+            (resolved_col("negative").gt(us(-1_001)), TruthValue::Maybe),
+            (resolved_col("negative").gt(us(-1_000)), TruthValue::False),
+        ];
+        for (expr, expected) in interval_checks {
+            let bound =
+                BoundExpr::try_new(expr, &interval_table.schema).context(DaftCoreComputeSnafu)?;
+            assert_eq!(
+                interval_stats.eval_expression(&bound)?.to_truth_value(),
                 expected
             );
         }
