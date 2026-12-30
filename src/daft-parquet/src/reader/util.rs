@@ -46,7 +46,13 @@ pub(super) fn eval_predicate_mask(
 ) -> DaftResult<BooleanArray> {
     batch.eval_expression(bound_pred).and_then(|m| {
         let b = m.bool()?;
-        Ok(b.as_arrow()?.clone())
+        let arr = b.as_arrow()?;
+        if arr.len() == 1 && batch.len() != 1 {
+            let val = arr.is_valid(0).then(|| arr.value(0));
+            Ok(BooleanArray::from(vec![val; batch.len()]))
+        } else {
+            Ok(arr.clone())
+        }
     })
 }
 
@@ -157,4 +163,35 @@ pub(super) fn project_to_schema(
         })
         .collect::<DaftResult<Vec<_>>>()?;
     Ok(batch.get_columns(&indices))
+}
+
+#[cfg(test)]
+mod tests {
+    use daft_dsl::null_lit;
+
+    use super::*;
+
+    #[test]
+    fn eval_predicate_mask_expands_constant_mask_to_batch_len() {
+        let s = Int32Array::from_iter(
+            Field::new("id", DataType::Int32),
+            [Some(1), Some(2), Some(3)],
+        )
+        .into_series();
+        let batch = RecordBatch::from_nonempty_columns(vec![s]).unwrap();
+
+        let bound_true = BoundExpr::try_new(null_lit().is_null(), &batch.schema).unwrap();
+        let mask_true = eval_predicate_mask(&batch, &bound_true).unwrap();
+        assert_eq!(mask_true.len(), 3);
+        assert_eq!(mask_true.true_count(), 3);
+
+        let bound_false = BoundExpr::try_new(null_lit().not_null(), &batch.schema).unwrap();
+        let mask_false = eval_predicate_mask(&batch, &bound_false).unwrap();
+        assert_eq!(mask_false.len(), 3);
+        assert_eq!(mask_false.true_count(), 0);
+
+        let empty_batch = RecordBatch::empty(Some(batch.schema.clone()));
+        let mask_empty = eval_predicate_mask(&empty_batch, &bound_true).unwrap();
+        assert_eq!(mask_empty.len(), 0);
+    }
 }

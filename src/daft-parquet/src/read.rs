@@ -812,4 +812,88 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_missing_struct_field_predicate_multi_row() {
+        use arrow::{
+            array::{Int32Array, StructArray},
+            datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema},
+        };
+        use daft_dsl::{functions::struct_::get as struct_get, unresolved_col};
+        use parquet::arrow::ArrowWriter;
+
+        let dir = std::env::temp_dir().join("daft_test_missing_struct_field_multi_row");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("test.parquet");
+
+        let x_field = Arc::new(ArrowField::new("x", ArrowDataType::Int32, false));
+        let struct_type = ArrowDataType::Struct(vec![x_field.clone()].into());
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int32, false),
+            ArrowField::new("s", struct_type, false),
+        ]));
+        let id_arr = Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5]));
+        let x_arr = Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50]));
+        let s_arr = Arc::new(StructArray::from(vec![(
+            x_field,
+            x_arr as arrow::array::ArrayRef,
+        )]));
+
+        let file = std::fs::File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        let batch = arrow::array::RecordBatch::try_new(schema, vec![id_arr, s_arr]).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let uri = file_path.to_str().unwrap().to_string();
+        let io_client = Arc::new(IOClient::new(IOConfig::default().into()).unwrap());
+        let runtime = get_io_runtime(true);
+        let pred = struct_get(unresolved_col("s"), "y").is_null();
+
+        // Prefilter path (reads both `id` and `s`, predicate references `s`).
+        let total_prefilter: usize = runtime
+            .block_within_async_context({
+                let uri = uri.clone();
+                let io_client = io_client.clone();
+                let pred = pred.clone();
+                async move {
+                    let opts = ParquetReadOptions {
+                        predicate: Some(pred),
+                        ..Default::default()
+                    };
+                    let mut stream = read_parquet(&uri, io_client, None, opts).await.unwrap();
+                    let mut count = 0;
+                    while let Some(batch) = stream.next().await {
+                        count += batch.unwrap().len();
+                    }
+                    count
+                }
+            })
+            .unwrap();
+        assert_eq!(total_prefilter, 5);
+
+        // Predicate-only path (only `s` is requested).
+        let total_pred_only: usize = runtime
+            .block_within_async_context({
+                let uri = uri.clone();
+                let io_client = io_client.clone();
+                async move {
+                    let opts = ParquetReadOptions {
+                        columns: Some(vec!["s".to_string()]),
+                        predicate: Some(pred),
+                        ..Default::default()
+                    };
+                    let mut stream = read_parquet(&uri, io_client, None, opts).await.unwrap();
+                    let mut count = 0;
+                    while let Some(batch) = stream.next().await {
+                        count += batch.unwrap().len();
+                    }
+                    count
+                }
+            })
+            .unwrap();
+        assert_eq!(total_pred_only, 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
