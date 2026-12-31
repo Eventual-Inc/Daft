@@ -108,6 +108,7 @@ Maintainers who additionally have merge access to the repository.
 | Zhiping Wu         | [@stayrascal](https://github.com/stayrascal)               | Bytedance   |
 | Junling Du         | [@dujl](https://github.com/dujl)                           | Bytedance   |
 
+
 ### Project Management Committee (PMC)
 
 The PMC provides oversight and governance for the Daft project. PMC members have voting rights on community decisions, including approving new Maintainers and setting the strategic direction of the project.
