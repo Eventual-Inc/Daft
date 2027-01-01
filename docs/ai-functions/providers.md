@@ -234,6 +234,14 @@ daft.set_provider(
     api_key=os.getenv("DATABRICKS_TOKEN"),
 )
 
+# For BetterToken (paid OpenAI-compatible multi-model gateway)
+# See: https://bettertoken.ai/en/
+daft.set_provider(
+    "openai",
+    base_url="https://bettertoken.ai/v1",
+    api_key=os.getenv("BETTERTOKEN_API_KEY"),
+)
+
 ```
 
 ## Prompting with vLLM Online Serving
