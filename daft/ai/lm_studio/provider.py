@@ -35,8 +35,11 @@ class LMStudioProvider(OpenAIProvider):
         else:
             # Ensure base_url ends with /v1 for LM Studio compatibility.
             base_url = options["base_url"]
-            if base_url is not None and not base_url.endswith("/v1"):
-                options["base_url"] = base_url.rstrip("/") + "/v1"
+            if base_url is not None:
+                base_url = base_url.rstrip("/")
+                if not base_url.endswith("/v1"):
+                    base_url += "/v1"
+                options["base_url"] = base_url
         super().__init__(name or "lm_studio", **options)
 
     def get_text_embedder(

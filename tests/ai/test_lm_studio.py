@@ -99,3 +99,17 @@ def test_lm_studio_dimension_probe_forwards_extra_body():
             encoding_format="float",
             extra_body=extra_body,
         )
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:1234",
+        "http://localhost:1234/",
+        "http://localhost:1234/v1",
+        "http://localhost:1234/v1/",
+    ],
+)
+def test_lm_studio_base_url_normalized_to_single_v1(base_url):
+    provider = LMStudioProvider(base_url=base_url)
+    assert provider._options["base_url"] == "http://localhost:1234/v1"
